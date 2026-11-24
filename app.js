@@ -1,0 +1,434 @@
+/* 전자세금계산서 — 앱에서 작성·검사하고 손택스(국세청 앱)에서 전자서명·발행한다.
+ * 홈택스는 개인이 쓸 수 있는 발행 API가 없어서, 이 앱은 발행 직전까지(작성·세액 계산·검사·항목 복사)와
+ * 발행 뒤 기록(승인번호·월별 합계)을 맡는다. 실제 발행·국세청 전송은 손택스/홈택스가 한다.
+ * 모든 데이터는 이 폰(브라우저)의 IndexedDB('taxinv')에만 저장된다. 서버로 보내지 않는다.
+ */
+'use strict';
+
+const APP_VERSION = '1.0.0';
+const BACKUP_STORES = ['invoices', 'partners', 'settings'];
+const SONTAX_PKG = 'kr.go.nts.android';
+
+/* ───────── 저장소(IndexedDB) ───────── */
+const DB = (() => {
+  let dbp = null;
+  function open() {
+    if (!dbp) dbp = new Promise((res, rej) => {
+      const r = indexedDB.open('taxinv', 1);
+      r.onupgradeneeded = () => {
+        const d = r.result;
+        for (const [n, k] of [['invoices', 'id'], ['partners', 'id'], ['settings', 'key']]) if (!d.objectStoreNames.contains(n)) d.createObjectStore(n, { keyPath: k });
+      };
+      r.onblocked = () => alert('앱이 다른 탭에서도 열려 있습니다. 다른 탭을 닫고 다시 열어 주세요.');
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+    return dbp;
+  }
+  async function run(store, mode, fn) {
+    const d = await open();
+    return new Promise((res, rej) => {
+      const t = d.transaction(store, mode);
+      let out;
+      const req = fn(t.objectStore(store));
+      if (req) req.onsuccess = () => { out = req.result; };
+      t.oncomplete = () => res(out);
+      t.onerror = () => rej(t.error);
+      t.onabort = () => rej(t.error || new Error('저장 취소됨'));
+    });
+  }
+  return {
+    all: (s) => run(s, 'readonly', (st) => st.getAll()),
+    get: (s, id) => run(s, 'readonly', (st) => st.get(id)),
+    put: (s, v) => run(s, 'readwrite', (st) => st.put(v)),
+    del: (s, id) => run(s, 'readwrite', (st) => st.delete(id)),
+    clear: (s) => run(s, 'readwrite', (st) => st.clear()),
+  };
+})();
+async function getSetting(key, def) { const r = await DB.get('settings', key); return r ? r.value : def; }
+const setSetting = (key, value) => DB.put('settings', { key, value });
+async function bizInfo() { return { bizNo: '', name: '', ceo: '', ...(await getSetting('biz', {})) }; }
+
+/* ───────── 도우미 ───────── */
+const $ = (s, el = document) => el.querySelector(s);
+const view = () => $('#view');
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const won = (n) => (Number(n) || 0).toLocaleString('ko-KR') + '원';
+const num = (n) => (Number(n) || 0).toLocaleString('ko-KR');
+const digits = (s) => String(s || '').replace(/\D/g, '');
+const pad = (n) => String(n).padStart(2, '0');
+function nowISO(d = new Date()) {
+  const o = -d.getTimezoneOffset(), a = Math.abs(o);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}${o >= 0 ? '+' : '-'}${pad(Math.floor(a / 60))}:${pad(a % 60)}`;
+}
+const todayStr = () => nowISO().slice(0, 10);
+const monthStr = () => todayStr().slice(0, 7);
+function fmtDate(s) { if (!s) return ''; const [, m, d] = s.slice(0, 10).split('-'); return `${+m}/${+d}(${'일월화수목금토'[new Date(s.slice(0, 10) + 'T00:00').getDay()]})`; }
+function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('on'), 2200); }
+function setTitle(t, back) { $('#title').textContent = t; $('#backBtn').hidden = !back; }
+const opts = (arr, sel) => arr.map((v) => `<option${v === sel ? ' selected' : ''}>${esc(v)}</option>`).join('');
+
+// 합계: 공급가액·세액·합계금액
+function sums(v) {
+  const supply = (v.lines || []).reduce((a, l) => a + (+l.supply || 0), 0);
+  const tax = (v.lines || []).reduce((a, l) => a + (+l.tax || 0), 0);
+  return { supply, tax, total: supply + tax };
+}
+// 세액 기본 계산: 과세 10%(원 단위 미만 버림), 영세율 0
+const autoTax = (supply, kind) => (kind === '영세율' ? 0 : Math.floor((+supply || 0) * 0.1));
+
+async function nextNo(date) {
+  const y = (date || todayStr()).slice(0, 4);
+  const seq = await getSetting('seq', {});
+  const n = (seq[y] || 0) + 1;
+  await setSetting('seq', { ...seq, [y]: n });
+  return `${y}-${String(n).padStart(4, '0')}`;
+}
+
+/* ───────── 라우터 ───────── */
+const routes = [
+  [/^#?\/?$/, 'list', viewList],
+  [/^#\/new$/, 'new', () => viewEdit(null)],
+  [/^#\/edit\/([\w-]+)$/, 'list', (m) => viewEdit(m[1])],
+  [/^#\/copy\/([\w-]+)$/, 'new', (m) => viewEdit(null, m[1])],
+  [/^#\/i\/([\w-]+)$/, 'list', (m) => viewInvoice(m[1])],
+  [/^#\/partners$/, 'partners', viewPartners],
+  [/^#\/settings$/, 'settings', viewSettings],
+];
+async function render() {
+  const h = (location.hash || '#/').split('?')[0];
+  for (const [re, tab, fn] of routes) {
+    const m = h.match(re);
+    if (m) {
+      document.querySelectorAll('.tabs a').forEach((a) => a.classList.toggle('on', a.dataset.tab === tab));
+      try { await fn(m); } catch (e) { console.error(e); view().innerHTML = `<div class="card errbox">오류: ${esc(e.message)}</div>`; }
+      window.scrollTo(0, 0);
+      return;
+    }
+  }
+  location.hash = '#/';
+}
+window.addEventListener('hashchange', render);
+$('#backBtn').addEventListener('click', () => (history.length > 1 ? history.back() : (location.hash = '#/')));
+
+/* ───────── 목록 ───────── */
+async function viewList() {
+  setTitle('전자세금계산서');
+  const [vs, b] = await Promise.all([DB.all('invoices'), bizInfo()]);
+  vs.sort((a, c) => (c.date || '').localeCompare(a.date || '') || (c.createdAt || '').localeCompare(a.createdAt || ''));
+  let ym = sessionStorage.getItem('tiM') || monthStr(), q = '';
+  const today = todayStr();
+  const late = vs.filter((v) => v.status === '작성중' && validDate(v.date) && today > deadlineOf(v.date));
+  const soon = vs.filter((v) => v.status === '작성중' && validDate(v.date) && today <= deadlineOf(v.date));
+  const draw = () => {
+    const inM = vs.filter((v) => (v.date || '').startsWith(ym) && v.status !== '취소');
+    const done = inM.filter((v) => v.status === '발행완료');
+    const S = (arr, k) => arr.reduce((a, v) => a + sums(v)[k], 0);
+    $('#ls_sum').innerHTML = `<div class="grid2" style="grid-template-columns:repeat(3,1fr)"><div><div class="muted">공급가액</div><b style="font-size:18px">${won(S(done, 'supply'))}</b></div><div><div class="muted">세액</div><b style="font-size:18px">${won(S(done, 'tax'))}</b></div><div><div class="muted">발행</div><b style="font-size:18px">${done.length}건</b></div></div>
+      <div class="muted" style="margin-top:6px;font-size:12px">발행완료로 표시한 것만 합칩니다 · 작성중 ${inM.length - done.length}건</div>`;
+    const s = q.trim(), sd = digits(s);
+    const L = (s ? vs : vs.filter((v) => (v.date || '').startsWith(ym))).filter((v) => !s || (v.partner?.name || '').includes(s) || (sd && digits(v.partner?.bizNo).includes(sd)) || (v.lines || []).some((l) => (l.name || '').includes(s)) || (v.ntsNo || '').includes(s));
+    $('#ls_list').innerHTML = L.map((v) => {
+      const T = sums(v);
+      return `<a class="item" href="#/i/${v.id}"><div class="row spread"><span class="t">${esc(v.partner?.name || '거래처 없음')}</span><span class="badge s-${esc(v.status)}">${esc(v.status)}</span></div>
+        <div class="row spread muted"><span>${esc(fmtDate(v.date))} · ${esc((v.lines || [])[0]?.name || '')}${(v.lines || []).length > 1 ? ` 외 ${v.lines.length - 1}` : ''}</span><b style="color:var(--ink)">${won(T.total)}</b></div></a>`;
+    }).join('') || `<div class="muted">${s ? '찾는 계산서가 없습니다.' : '이 달에 쓴 계산서가 없습니다.'}</div>`;
+  };
+  view().innerHTML = `
+    ${!(bizNoValid(b.bizNo) && b.name) ? '<a class="card warnbox" href="#/settings" style="display:block;text-decoration:none">처음이세요? ⚙️ 설정에서 내 사업자 정보(공급자)를 먼저 넣어 주세요 ›</a>' : ''}
+    ${late.length ? `<div class="card errbox" style="margin-top:0">⏰ 발급기한이 지난 작성중 계산서 ${late.length}건: ${late.slice(0, 3).map((v) => `<a href="#/i/${v.id}">${esc(v.partner?.name || '')} ${esc(fmtDate(v.date))}</a>`).join(', ')}</div>` : ''}
+    ${soon.length ? `<div class="card warnlist" style="margin-top:0">📝 발행 기다리는 계산서 ${soon.length}건 (기한: 공급한 달의 다음 달 10일)</div>` : ''}
+    <div class="row" style="margin-bottom:10px"><input type="month" id="ls_m" value="${ym}" style="flex:1"><a class="btn primary" href="#/new">✍️ 새로 쓰기</a></div>
+    <div class="card hero" id="ls_sum"></div>
+    <input id="ls_q" placeholder="거래처·사업자번호·품목·승인번호로 찾기 (전체 기간)" style="margin-bottom:8px">
+    <div class="card"><div id="ls_list"></div></div>`;
+  $('#ls_m').onchange = (e) => { ym = e.target.value || monthStr(); sessionStorage.setItem('tiM', ym); draw(); };
+  $('#ls_q').oninput = (e) => { q = e.target.value; draw(); };
+  draw();
+}
+
+/* ───────── 쓰기·고치기 ───────── */
+async function viewEdit(id, copyFrom) {
+  const [v0, src, partners] = await Promise.all([id ? DB.get('invoices', id) : null, copyFrom ? DB.get('invoices', copyFrom) : null, DB.all('partners')]);
+  setTitle(id ? '계산서 고치기' : '새 세금계산서', true);
+  if (id && !v0) { view().innerHTML = '<div class="empty">계산서를 찾을 수 없습니다.</div>'; return; }
+  if (v0 && v0.status === '발행완료') { view().innerHTML = '<div class="card warnbox">이미 발행완료로 표시된 계산서는 고칠 수 없습니다. 잘못 발행했다면 손택스에서 수정발행하고, 여기서는 ‘복사해서 새로’를 쓰세요.</div>'; return; }
+  const base = v0 || (src ? { kind: src.kind, purpose: src.purpose, partner: { ...src.partner }, lines: src.lines.map((l) => ({ ...l, md: '' })), note: src.note || '' } : {});
+  const v = { date: todayStr(), kind: '과세', purpose: '청구', partner: { bizNo: '', name: '', ceo: '', addr: '', type: '', item: '', email: '' }, lines: [{ md: '', name: '', spec: '', qty: '', price: '', supply: '', tax: '', taxEdited: false }], note: '', ...base };
+  if (!id) v.date = todayStr();
+  partners.sort((a, b) => (b.lastAt || '').localeCompare(a.lastAt || ''));
+  const P = v.partner;
+  view().innerHTML = `
+    <div class="card"><div class="grid2"><div><label for="e_date">작성일자</label><input id="e_date" type="date" value="${esc(v.date)}"></div>
+      <div><label for="e_kind">과세 구분</label><select id="e_kind">${opts(['과세', '영세율'], v.kind)}</select></div></div>
+      <label>영수 / 청구</label><div class="seg" role="radiogroup" aria-label="영수 청구">${['청구', '영수'].map((x) => `<label><input type="radio" name="e_pur" value="${x}"${v.purpose === x ? ' checked' : ''}><span>${x === '청구' ? '청구 (아직 안 받음)' : '영수 (이미 받음)'}</span></label>`).join('')}</div></div>
+    <div class="card"><h2>공급받는자 (거래처)</h2>
+      ${partners.length ? `<select id="e_pick"><option value="">저장된 거래처에서 고르기</option>${partners.map((p) => `<option value="${p.id}">${esc(p.name)} · ${esc(fmtBizNo(p.bizNo))}</option>`).join('')}</select>` : '<div class="muted" style="font-size:13px">처음 넣은 거래처는 저장할 때 자동으로 기억됩니다.</div>'}
+      <label for="p_no">사업자등록번호</label><input id="p_no" inputmode="numeric" value="${esc(fmtBizNo(P.bizNo))}" placeholder="000-00-00000"><div id="p_noMsg" class="muted" style="font-size:12px"></div>
+      <div class="grid2"><div><label for="p_name">상호</label><input id="p_name" value="${esc(P.name)}"></div><div><label for="p_ceo">대표자 성명</label><input id="p_ceo" value="${esc(P.ceo)}"></div></div>
+      <label for="p_email">이메일 (계산서 받는 곳)</label><input id="p_email" type="email" inputmode="email" value="${esc(P.email)}">
+      <details style="margin-top:8px"><summary class="muted">주소·업태·종목 (선택)</summary>
+        <label for="p_addr">사업장 주소</label><input id="p_addr" value="${esc(P.addr)}">
+        <div class="grid2"><div><label for="p_type">업태</label><input id="p_type" value="${esc(P.type)}"></div><div><label for="p_item">종목</label><input id="p_item" value="${esc(P.item)}"></div></div></details></div>
+    <div class="card"><h2>품목</h2><div id="e_lines"></div>
+      <button class="btn small" id="e_add" type="button">+ 품목 추가</button>
+      <div class="muted" style="font-size:12px;margin-top:6px">세액은 공급가액의 10%(원 단위 미만 버림)로 자동 계산됩니다. 손택스 계산과 다르면 세액 칸을 직접 고치세요.</div>
+      <div class="grid2" style="grid-template-columns:repeat(3,1fr);margin-top:10px"><div><div class="muted">공급가액</div><b id="t_s">0</b></div><div><div class="muted">세액</div><b id="t_t">0</b></div><div><div class="muted">합계</div><b id="t_a" style="font-size:18px">0</b></div></div></div>
+    <div class="card"><label for="e_note">비고 (선택)</label><input id="e_note" value="${esc(v.note)}"></div>
+    <button class="btn primary block" id="e_save" type="button">💾 저장하고 검사하기</button>`;
+
+  const lines = v.lines.map((l) => ({ ...l }));
+  const kind = () => $('#e_kind').value;
+  const readLines = () => view().querySelectorAll('[data-l]').forEach((el) => {
+    const l = lines[+el.dataset.i], k = el.dataset.l;
+    l[k] = ['md', 'name', 'spec'].includes(k) ? el.value : (el.value === '' ? '' : +el.value);
+  });
+  const calc = () => {
+    readLines();
+    const T = sums({ lines });
+    $('#t_s').textContent = num(T.supply); $('#t_t').textContent = num(T.tax); $('#t_a').textContent = won(T.total);
+  };
+  const drawLines = () => {
+    const mdDef = `${+$('#e_date').value.slice(5, 7) || ''}/${+$('#e_date').value.slice(8, 10) || ''}`;
+    $('#e_lines').innerHTML = lines.map((l, i) => `<div class="line-card">
+      <div class="row"><input data-l="md" data-i="${i}" value="${esc(l.md || mdDef)}" placeholder="월/일" style="width:72px" aria-label="월일"><input data-l="name" data-i="${i}" value="${esc(l.name)}" placeholder="품목" style="flex:1">${lines.length > 1 ? `<button class="btn small danger" data-x="${i}" type="button" aria-label="품목 지우기">✕</button>` : ''}</div>
+      <div class="row" style="margin-top:6px"><input data-l="spec" data-i="${i}" value="${esc(l.spec || '')}" placeholder="규격" style="width:72px"><input data-l="qty" data-i="${i}" type="number" inputmode="decimal" step="any" value="${esc(l.qty)}" placeholder="수량" style="width:70px"><input data-l="price" data-i="${i}" type="number" inputmode="numeric" value="${esc(l.price)}" placeholder="단가" style="flex:1"></div>
+      <div class="grid2" style="margin-top:6px"><div><label style="margin-top:0">공급가액</label><input data-l="supply" data-i="${i}" type="number" inputmode="numeric" value="${esc(l.supply)}"></div><div><label style="margin-top:0">세액</label><input data-l="tax" data-i="${i}" type="number" inputmode="numeric" value="${esc(l.tax)}"></div></div></div>`).join('');
+    view().querySelectorAll('[data-l]').forEach((el) => {
+      el.oninput = () => {
+        const i = +el.dataset.i, k = el.dataset.l;
+        readLines();
+        const l = lines[i];
+        if (k === 'qty' || k === 'price') { if (l.qty !== '' && l.price !== '') { l.supply = Math.round(+l.qty * +l.price); view().querySelector(`[data-l=supply][data-i="${i}"]`).value = l.supply; } }
+        if (k === 'tax') l.taxEdited = true;
+        if ((k === 'qty' || k === 'price' || k === 'supply') && !l.taxEdited) { l.tax = l.supply === '' ? '' : autoTax(l.supply, kind()); view().querySelector(`[data-l=tax][data-i="${i}"]`).value = l.tax; }
+        calc();
+      };
+    });
+    view().querySelectorAll('[data-x]').forEach((bt) => { bt.onclick = () => { readLines(); lines.splice(+bt.dataset.x, 1); drawLines(); }; });
+    calc();
+  };
+  $('#e_add').onclick = () => { readLines(); lines.push({ md: '', name: '', spec: '', qty: '', price: '', supply: '', tax: '', taxEdited: false }); drawLines(); };
+  $('#e_kind').onchange = () => { readLines(); lines.forEach((l) => { if (!l.taxEdited && l.supply !== '') l.tax = autoTax(l.supply, kind()); if (kind() === '영세율') { l.tax = l.supply === '' ? '' : 0; l.taxEdited = false; } }); drawLines(); };
+  $('#e_date').onchange = () => { readLines(); drawLines(); };
+  const noMsg = () => {
+    const d = digits($('#p_no').value);
+    $('#p_noMsg').textContent = !d ? '' : d.length === 13 ? '13자리: 사업자가 아닌 개인(주민등록번호)에게 발급할 때만' : d.length !== 10 ? '10자리 숫자를 넣어 주세요' : bizNoValid(d) ? '✅ 올바른 사업자등록번호 형식' : '⚠️ 맞지 않는 번호입니다(오타 확인)';
+    $('#p_noMsg').style.color = d.length === 10 && !bizNoValid(d) ? 'var(--red)' : '';
+  };
+  $('#p_no').oninput = noMsg; $('#p_no').onblur = () => { const d = digits($('#p_no').value); if (d.length === 10) $('#p_no').value = fmtBizNo(d); };
+  noMsg();
+  if ($('#e_pick')) $('#e_pick').onchange = (ev) => {
+    const p = partners.find((x) => x.id === ev.target.value); if (!p) return;
+    $('#p_no').value = fmtBizNo(p.bizNo); $('#p_name').value = p.name || ''; $('#p_ceo').value = p.ceo || ''; $('#p_email').value = p.email || '';
+    $('#p_addr').value = p.addr || ''; $('#p_type').value = p.type || ''; $('#p_item').value = p.item || ''; noMsg();
+  };
+  drawLines();
+
+  $('#e_save').onclick = async () => {
+    readLines();
+    const ls = lines.filter((l) => l.name || l.supply !== '').map((l) => ({ md: (l.md || '').trim(), name: (l.name || '').trim(), spec: (l.spec || '').trim(), qty: l.qty, price: l.price, supply: l.supply === '' ? 0 : Math.round(+l.supply), tax: l.tax === '' ? 0 : Math.round(+l.tax), taxEdited: !!l.taxEdited }));
+    if (!ls.length) { toast('품목을 넣어 주세요'); return; }
+    const now = nowISO(), date = $('#e_date').value || todayStr();
+    const partner = { bizNo: digits($('#p_no').value), name: $('#p_name').value.trim(), ceo: $('#p_ceo').value.trim(), email: $('#p_email').value.trim(), addr: $('#p_addr').value.trim(), type: $('#p_type').value.trim(), item: $('#p_item').value.trim() };
+    const out = { ...v, id: v.id || uid(), date, kind: kind(), purpose: (view().querySelector('[name=e_pur]:checked') || {}).value || '청구', partner, lines: ls, note: $('#e_note').value.trim(), status: v.status || '작성중', updatedAt: now };
+    if (!out.no) out.no = await nextNo(date);
+    if (!out.createdAt) out.createdAt = now;
+    out.log = [...(out.log || []), { at: now, what: id ? '고침' : '작성' }];
+    await DB.put('invoices', out);
+    // 거래처 기억(사업자번호 기준)
+    if (partner.bizNo && partner.name) {
+      const ps = await DB.all('partners');
+      const p0 = ps.find((x) => x.bizNo === partner.bizNo) || { id: uid() };
+      await DB.put('partners', { ...p0, ...partner, lastAt: now });
+    }
+    toast('저장했습니다');
+    location.replace(`#/i/${out.id}`);
+  };
+}
+
+/* ───────── 보기: 검사 → 손택스 발행 → 승인번호 기록 ───────── */
+function sontaxOpen() {
+  const fallback = `https://play.google.com/store/apps/details?id=${SONTAX_PKG}`;
+  if (/Android/i.test(navigator.userAgent)) {
+    location.href = `intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=${SONTAX_PKG};S.browser_fallback_url=${encodeURIComponent(fallback)};end`;
+  } else if (/iPhone|iPad/i.test(navigator.userAgent)) {
+    location.href = 'https://apps.apple.com/kr/search?term=%EC%86%90%ED%83%9D%EC%8A%A4';
+  } else {
+    window.open('https://www.hometax.go.kr', '_blank', 'noopener');
+  }
+}
+
+async function viewInvoice(id) {
+  const v = await DB.get('invoices', id);
+  setTitle('세금계산서', true);
+  if (!v) { view().innerHTML = '<div class="empty">계산서를 찾을 수 없습니다.</div>'; return; }
+  const b = await bizInfo();
+  const T = sums(v), P = v.partner || {};
+  const { errors, warnings } = checkInvoice(v, b);
+  const done = v.status === '발행완료';
+  const copied = new Set(v.copied || []);
+  // 손택스 '건별 발급' 화면에 넣는 순서대로
+  const rows = [
+    ['p_no', '공급받는자 등록번호', fmtBizNo(P.bizNo), digits(P.bizNo)],
+    ['p_name', '공급받는자 상호', P.name],
+    ['p_ceo', '공급받는자 성명', P.ceo],
+    ['p_email', '공급받는자 이메일', P.email],
+    ['date', '작성일자', v.date, v.date.replace(/-/g, '')],
+    ...v.lines.flatMap((l, i) => [
+      [`l${i}name`, `품목 ${i + 1} (${l.md || ''})`, l.name],
+      ...(l.spec ? [[`l${i}spec`, `품목 ${i + 1} 규격`, l.spec]] : []),
+      ...(l.qty !== '' && l.qty != null ? [[`l${i}qty`, `품목 ${i + 1} 수량`, String(l.qty)]] : []),
+      ...(l.price !== '' && l.price != null ? [[`l${i}price`, `품목 ${i + 1} 단가`, num(l.price), String(l.price)]] : []),
+      [`l${i}supply`, `품목 ${i + 1} 공급가액`, num(l.supply), String(l.supply)],
+      [`l${i}tax`, `품목 ${i + 1} 세액`, num(l.tax), String(l.tax)],
+    ]),
+    ...(v.note ? [['note', '비고', v.note]] : []),
+  ].filter((r) => r[2]);
+  view().innerHTML = `
+    <div class="card"><div class="row spread"><b style="font-size:17px">${esc(P.name || '거래처 없음')}</b><span class="badge s-${esc(v.status)}">${esc(v.status)}</span></div>
+      <div class="muted">${esc(fmtBizNo(P.bizNo))} · ${esc(v.date)} · ${esc(v.kind)} · ${esc(v.purpose)}</div>
+      <table class="lines" style="margin-top:8px"><thead><tr><th>월일</th><th>품목</th><th>공급가액</th><th>세액</th></tr></thead>
+        <tbody>${v.lines.map((l) => `<tr><td>${esc(l.md)}</td><td>${esc(l.name)}${l.spec ? ` <span class="muted">(${esc(l.spec)})</span>` : ''}</td><td>${num(l.supply)}</td><td>${num(l.tax)}</td></tr>`).join('')}</tbody>
+        <tfoot><tr><th></th><th>합계 ${won(T.total)}</th><th>${num(T.supply)}</th><th>${num(T.tax)}</th></tr></tfoot></table>
+      ${done ? `<div class="okbox">✅ 발행완료 ${esc(fmtDate(v.issuedAt || ''))}${v.ntsNo ? `<br>승인번호 ${esc(v.ntsNo)}` : ''}</div>` : ''}</div>
+    ${done ? '' : `<div class="card"><h2>1. 검사</h2>
+      ${errors.length ? `<div class="errbox" role="alert" style="margin-top:0"><b>고쳐야 발행할 수 있습니다 (${errors.length})</b><ul>${errors.map((e) => `<li>${esc(e)}</li>`).join('')}</ul></div>` : '<div class="okbox" style="margin-top:0">✅ 검사 통과 — 손택스에서 발행할 준비가 됐습니다</div>'}
+      ${warnings.length ? `<div class="warnlist"><b>확인하세요 (${warnings.length})</b><ul>${warnings.map((e) => `<li>${esc(e)}</li>`).join('')}</ul></div>` : ''}
+      ${errors.length ? `<a class="btn primary block" href="#/edit/${v.id}" style="margin-top:10px">✏️ 고치러 가기</a>` : ''}</div>
+    ${errors.length ? '' : `<div class="card"><h2>2. 손택스에서 발행</h2>
+      <ol class="steps"><li>아래 <b>📱 손택스 열기</b> → 로그인(간편인증·공동인증서)</li>
+        <li>전체메뉴 → <b>계산서·영수증·카드</b> → <b>전자(세금)계산서 발급</b> → <b>건별 발급</b> (화면 이름은 업데이트로 조금 다를 수 있음)</li>
+        <li>아래 칸을 하나씩 <b>📋 복사</b>해서 같은 칸에 붙여 넣기 (복사한 칸은 줄이 그어짐)</li>
+        <li>영수/청구는 <b>${esc(v.purpose)}</b>, 과세 구분은 <b>${esc(v.kind)}</b> 선택 → 합계 <b>${won(T.total)}</b> 맞는지 확인 → 발급(전자서명)</li>
+        <li>발급 후 나오는 <b>승인번호</b>를 3번 칸에 넣고 ‘발행완료’ 누르기</li></ol>
+      <button class="btn primary block" id="v_open" type="button" style="margin-top:10px">📱 손택스 열기</button>
+      <div style="margin-top:10px">${rows.map((r) => `<div class="copyrow${copied.has(r[0]) ? ' done' : ''}" data-row="${r[0]}"><div><div class="k">${esc(r[1])}</div><div class="v">${esc(r[2])}</div></div><button class="btn small" type="button" data-copy="${r[0]}">📋 복사</button></div>`).join('')}</div>
+      <button class="btn small" id="v_reset" type="button" style="margin-top:6px">복사 표시 지우기</button></div>
+    <div class="card"><h2>3. 발행 기록</h2>
+      <label for="v_nts">승인번호 (손택스 발급 완료 화면에 나옴)</label><input id="v_nts" inputmode="numeric" placeholder="예: 20261124-10000000-00000000" value="${esc(v.ntsNo || '')}">
+      <button class="btn primary block" id="v_done" type="button" style="margin-top:10px">✅ 발행완료로 표시</button></div>`}`}
+    <div class="row"><a class="btn block" href="#/copy/${v.id}">📄 복사해서 새로</a>${done ? `<button class="btn block" id="v_undo" type="button">↩ 작성중으로</button>` : `<a class="btn block" href="#/edit/${v.id}">✏️ 고치기</a>`}<button class="btn block danger" id="v_del" type="button">🗑 삭제</button></div>
+    <div class="card" style="margin-top:12px"><h2>기록</h2>${(v.log || []).slice().reverse().map((x) => `<div class="muted" style="font-size:13px">${esc(new Date(x.at).toLocaleString('ko-KR'))} · ${esc(x.what)}</div>`).join('') || '<div class="muted">없음</div>'}</div>`;
+
+  const save = async (patch, what) => {
+    const cur = await DB.get('invoices', id);
+    const out = { ...cur, ...patch, updatedAt: nowISO() };
+    if (what) out.log = [...(cur.log || []), { at: nowISO(), what }];
+    await DB.put('invoices', out);
+    return out;
+  };
+  if ($('#v_open')) $('#v_open').onclick = async () => { await save({}, '손택스 열기'); sontaxOpen(); };
+  view().querySelectorAll('[data-copy]').forEach((bt) => { bt.onclick = async () => {
+    const r = rows.find((x) => x[0] === bt.dataset.copy); if (!r) return;
+    const val = r[3] ?? r[2];
+    try { await navigator.clipboard.writeText(val); toast(`${r[1]} 복사됨`); } catch { prompt('길게 눌러 복사하세요', val); }
+    copied.add(r[0]); bt.closest('.copyrow').classList.add('done');
+    await save({ copied: [...copied] });
+  }; });
+  if ($('#v_reset')) $('#v_reset').onclick = async () => { await save({ copied: [] }); render(); };
+  if ($('#v_done')) $('#v_done').onclick = async () => {
+    const n = $('#v_nts').value.trim(), nd = digits(n);
+    if (n && nd.length !== 24) { if (!confirm(`승인번호는 보통 24자리 숫자입니다(지금 ${nd.length}자리). 그대로 저장할까요?`)) return; }
+    if (!n && !confirm('승인번호 없이 발행완료로 표시할까요? (나중에 넣을 수 있습니다)')) return;
+    const nts = nd.length === 24 ? `${nd.slice(0, 8)}-${nd.slice(8, 16)}-${nd.slice(16)}` : n;
+    await save({ status: '발행완료', ntsNo: nts, issuedAt: nowISO() }, `발행완료${nts ? ' · 승인번호 ' + nts : ''}`);
+    toast('발행완료로 표시했습니다'); render();
+  };
+  if ($('#v_undo')) $('#v_undo').onclick = async () => {
+    if (!confirm('작성중으로 되돌릴까요? (손택스에서 발행한 계산서는 그대로입니다. 이 앱의 표시만 바뀝니다)')) return;
+    await save({ status: '작성중' }, '작성중으로 되돌림'); render();
+  };
+  $('#v_del').onclick = async () => {
+    if (!confirm(done ? '이 앱의 기록만 지웁니다. 손택스에서 발행한 계산서는 지워지지 않습니다. 지울까요?' : '이 계산서를 지울까요? 되돌릴 수 없습니다.')) return;
+    await DB.del('invoices', id); toast('지웠습니다'); location.replace('#/');
+  };
+}
+
+/* ───────── 거래처 ───────── */
+async function viewPartners() {
+  setTitle('거래처');
+  const ps = (await DB.all('partners')).sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+  view().innerHTML = `<div class="card"><div class="muted" style="font-size:13px">계산서를 저장하면 거래처가 자동으로 기억됩니다. 여기서 고치거나 지울 수 있습니다.</div></div>
+    ${ps.map((p) => `<div class="card" data-p="${p.id}"><div class="row spread"><b>${esc(p.name)}</b><span class="muted">${bizNoValid(p.bizNo) ? '✅' : '⚠️'} ${esc(fmtBizNo(p.bizNo))}</span></div>
+      <div class="grid2"><div><label>상호</label><input data-f="name" value="${esc(p.name)}"></div><div><label>대표자</label><input data-f="ceo" value="${esc(p.ceo || '')}"></div></div>
+      <label>사업자등록번호</label><input data-f="bizNo" inputmode="numeric" value="${esc(fmtBizNo(p.bizNo))}">
+      <label>이메일</label><input data-f="email" type="email" value="${esc(p.email || '')}">
+      <label>주소</label><input data-f="addr" value="${esc(p.addr || '')}">
+      <div class="grid2"><div><label>업태</label><input data-f="type" value="${esc(p.type || '')}"></div><div><label>종목</label><input data-f="item" value="${esc(p.item || '')}"></div></div>
+      <div class="row" style="margin-top:8px"><button class="btn small primary" data-save="${p.id}" type="button">저장</button><button class="btn small danger" data-del="${p.id}" type="button">삭제</button></div></div>`).join('') || '<div class="empty">아직 거래처가 없습니다.</div>'}`;
+  view().querySelectorAll('[data-save]').forEach((bt) => { bt.onclick = async () => {
+    const card = bt.closest('[data-p]'), p = ps.find((x) => x.id === bt.dataset.save);
+    const f = (k) => card.querySelector(`[data-f=${k}]`).value.trim();
+    const out = { ...p, name: f('name'), ceo: f('ceo'), bizNo: digits(f('bizNo')), email: f('email'), addr: f('addr'), type: f('type'), item: f('item') };
+    if (out.bizNo.length === 10 && !bizNoValid(out.bizNo) && !confirm('사업자등록번호가 맞지 않는 번호입니다. 그래도 저장할까요?')) return;
+    await DB.put('partners', out); toast('저장했습니다'); render();
+  }; });
+  view().querySelectorAll('[data-del]').forEach((bt) => { bt.onclick = async () => { if (!confirm('이 거래처를 지울까요? (써 둔 계산서는 그대로)')) return; await DB.del('partners', bt.dataset.del); render(); }; });
+}
+
+/* ───────── 설정: 공급자 정보·백업 ───────── */
+async function viewSettings() {
+  setTitle('설정');
+  const b = await bizInfo();
+  const last = await getSetting('lastBackup', null);
+  view().innerHTML = `<div class="card"><h2>내 사업자 정보 <span class="muted">(공급자)</span></h2>
+      <div class="muted" style="font-size:13px">손택스에 로그인하면 공급자 칸은 자동으로 채워집니다. 여기 정보는 검사(번호 확인)와 기록용입니다.</div>
+      <label for="s_no">사업자등록번호</label><input id="s_no" inputmode="numeric" value="${esc(fmtBizNo(b.bizNo))}" placeholder="000-00-00000"><div id="s_noMsg" class="muted" style="font-size:12px"></div>
+      <div class="grid2"><div><label for="s_name">상호</label><input id="s_name" value="${esc(b.name)}"></div><div><label for="s_ceo">대표자 성명</label><input id="s_ceo" value="${esc(b.ceo)}"></div></div>
+      <label for="s_addr">사업장 주소</label><input id="s_addr" value="${esc(b.addr || '')}">
+      <div class="grid2"><div><label for="s_type">업태</label><input id="s_type" value="${esc(b.type || '')}"></div><div><label for="s_item">종목</label><input id="s_item" value="${esc(b.item || '')}"></div></div>
+      <button class="btn primary block" id="s_save" type="button" style="margin-top:12px">💾 저장</button></div>
+    <div class="card"><h2>알아 두기</h2><ul class="steps">
+      <li>발급기한: 공급한 달의 <b>다음 달 10일</b>까지</li>
+      <li>손택스·홈택스에서 발급하면 국세청 전송과 거래처 이메일 발송은 자동입니다</li>
+      <li>이 앱은 발행 전 작성·검사와 발행 기록을 돕는 앱입니다. 실제 발행은 손택스에서 본인 인증으로 합니다</li>
+      <li>세금 판단(과세·영세율, 가산세 등)은 세무 담당자에게 확인하세요</li></ul></div>
+    <div class="card"><h2>백업 (꼭 해 주세요)</h2>
+      <div class="muted">기록은 이 폰에만 저장됩니다. 백업 파일을 받아 구글 드라이브·PC 등에 보관하세요.</div>
+      <div class="muted">마지막 백업: ${last ? new Date(last).toLocaleString('ko-KR') : '없음'}</div>
+      <button class="btn primary block" id="s_export" type="button" style="margin-top:10px">⬇ 백업 파일 받기</button>
+      <label class="btn block" style="margin-top:8px;color:var(--ink)">⬆ 백업 파일로 복원<input id="s_import" type="file" accept="application/json,.json" hidden></label>
+      <div class="row" style="margin-top:8px"><select id="s_y" style="flex:1">${[...new Set([todayStr().slice(0, 4), String(+todayStr().slice(0, 4) - 1)])].map((y) => `<option>${y}</option>`).join('')}</select><button class="btn" id="s_csv" type="button">⬇ 연간 엑셀(CSV)</button></div></div>
+    <div class="card"><h2>앱 정보</h2><div class="muted">전자세금계산서 v${APP_VERSION}<br>폰 홈 화면에 추가: 크롬 ⋮ → '홈 화면에 추가' 또는 '앱 설치'</div></div>`;
+  const noMsg = () => { const d = digits($('#s_no').value); $('#s_noMsg').textContent = !d ? '' : bizNoValid(d) ? '✅ 올바른 번호 형식' : '⚠️ 맞지 않는 번호입니다'; };
+  $('#s_no').oninput = noMsg; noMsg();
+  $('#s_save').onclick = async () => {
+    const out = { ...b, bizNo: digits($('#s_no').value), name: $('#s_name').value.trim(), ceo: $('#s_ceo').value.trim(), addr: $('#s_addr').value.trim(), type: $('#s_type').value.trim(), item: $('#s_item').value.trim() };
+    if (out.bizNo && !bizNoValid(out.bizNo) && !confirm('사업자등록번호가 맞지 않는 번호입니다. 그래도 저장할까요?')) return;
+    await setSetting('biz', out); toast('저장했습니다');
+  };
+  $('#s_export').onclick = exportBackup;
+  $('#s_import').onchange = async (e) => {
+    const f = e.target.files[0]; e.target.value = '';
+    if (!f) return;
+    if (!confirm('지금 폰에 있는 기록을 모두 지우고 백업 파일 내용으로 바꿉니다. 계속할까요?')) return;
+    try {
+      const data = JSON.parse(await f.text());
+      if (data.app !== 'tax-invoice' || !data.stores) throw new Error('이 앱의 백업 파일이 아닙니다');
+      for (const s of BACKUP_STORES) { await DB.clear(s); for (const v of data.stores[s] || []) await DB.put(s, v); }
+      toast('복원했습니다'); render();
+    } catch (err) { alert('복원하지 못했습니다: ' + err.message); }
+  };
+  $('#s_csv').onclick = async () => {
+    const y = $('#s_y').value;
+    const vs = (await DB.all('invoices')).filter((v) => (v.date || '').startsWith(y) && v.status !== '취소').sort((a, b) => a.date.localeCompare(b.date));
+    const cell = (v) => { let s = String(v ?? ''); if (/^[=+\-@]/.test(s) && typeof v !== 'number') s = "'" + s; return `"${s.replace(/"/g, '""')}"`; };
+    const head = ['작성일자', '상태', '승인번호', '거래처', '사업자등록번호', '과세구분', '영수청구', '품목', '공급가액', '세액', '합계'];
+    const body = vs.map((v) => { const T = sums(v); return [v.date, v.status, v.ntsNo || '', v.partner?.name || '', fmtBizNo(v.partner?.bizNo), v.kind, v.purpose, (v.lines || []).map((l) => l.name).join(' / '), T.supply, T.tax, T.total]; });
+    const csv = '﻿' + [head, ...body].map((r) => r.map(cell).join(',')).join('\r\n');
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = `전자세금계산서-${y}.csv`; a.click();
+  };
+}
+async function exportBackup() {
+  const stores = {};
+  for (const s of BACKUP_STORES) stores[s] = await DB.all(s);
+  const blob = new Blob([JSON.stringify({ app: 'tax-invoice', version: APP_VERSION, at: nowISO(), stores })], { type: 'application/json' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `전자세금계산서-백업-${todayStr()}.json`; a.click();
+  await setSetting('lastBackup', nowISO()); toast('백업 파일을 받았습니다');
+}
+
+/* ───────── 시작 ───────── */
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+render();
