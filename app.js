@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const APP_VERSION = '1.0.1';
+const APP_VERSION = '1.0.2';
 const BACKUP_STORES = ['invoices', 'partners', 'settings'];
 const SONTAX_PKG = 'kr.go.nts.android';
 
@@ -430,5 +430,18 @@ async function exportBackup() {
 }
 
 /* ───────── 시작 ───────── */
-if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  const hadSW = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js').then((reg) => {
+    // 앱을 다시 볼 때마다 새 버전이 있는지 확인
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); });
+  }).catch(() => {});
+  // 새 버전이 켜지면 화면을 한 번 새로 불러온다. 쓰는 중인 화면이면 지우지 않도록 알림만
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadSW || reloaded) return;
+    if (/#\/(new|edit|copy)|#\/(job|ledger)\/|#\/rcpt\/new/.test(location.hash) || document.querySelector('input:focus, textarea:focus')) { toast('새 버전이 나왔습니다. 저장한 뒤 앱을 다시 열면 바뀝니다'); return; }
+    reloaded = true; location.reload();
+  });
+}
 render();
