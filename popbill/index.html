@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0B1F4B">
+  <title>팝빌 연동 준비</title>
+  <link rel="icon" href="../icons/icon-192.png?v=1">
+  <link rel="stylesheet" href="../style.css">
+  <style>
+    body { padding-bottom: 24px; }
+    ol.big { padding-left: 20px; margin: 0; }
+    ol.big > li { margin: 8px 0; }
+    code, .k { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; font-size: 13px; word-break: break-all; }
+    table.p { width: 100%; border-collapse: collapse; font-size: 13px; }
+    table.p td { border-bottom: 1px solid var(--line); padding: 6px 4px; vertical-align: top; }
+    table.p td:first-child { white-space: nowrap; font-weight: 700; }
+    .who { display: inline-block; font-size: 12px; font-weight: 800; border-radius: 6px; padding: 1px 7px; margin-right: 4px; }
+    .me { background: #FFC83D; color: #1A1300; }
+    .done { background: var(--green); color: #fff; }
+  </style>
+</head>
+<body>
+  <header class="top"><a class="back" href="../#/settings" aria-label="앱으로">‹</a><h1>팝빌 연동 준비</h1></header>
+  <main>
+    <div class="card">
+      <b>이렇게 동작합니다</b>
+      <div class="muted" style="margin-top:6px">전자세금계산서 앱 → <b>내 구글 Apps Script</b>(팝빌 키 보관) → <b>팝빌</b> → 국세청.<br>
+      앱에서 <b>🔏 발행 승인</b>만 누르면 팝빌에 등록한 공동인증서로 전자서명되어 발행됩니다. 팝빌 키는 폰·앱에 두지 않습니다.</div>
+      <div class="muted" style="margin-top:6px">표시: <span class="who me">직접</span> 본인이 해야 하는 일(가입·인증서·결제·키) · <span class="who done">준비됨</span> 이미 만들어 둔 것</div>
+    </div>
+
+    <div class="card"><h2>1. 팝빌 API 연동신청 <span class="who me">직접</span></h2>
+      <ol class="big">
+        <li><a href="https://developers.popbill.com" target="_blank" rel="noopener">팝빌 개발자센터</a>에서 <b>연동신청</b>을 합니다. 신청하면 <b>LinkID</b>와 <b>SecretKey</b>(테스트용)가 발급됩니다.</li>
+        <li>SecretKey는 비밀번호와 같습니다. 채팅·메일·메모 앱에 붙여 넣지 말고, 아래 3단계의 <b>스크립트 속성</b>에만 넣으세요.</li>
+        <li>신청 화면의 세부 항목·심사 여부는 팝빌 안내를 따르세요.</li>
+      </ol>
+    </div>
+
+    <div class="card"><h2>2. 팝빌 회원가입 · 인증서 · 포인트 <span class="who me">직접</span></h2>
+      <ol class="big">
+        <li><b>테스트</b>: <a href="https://test.popbill.com" target="_blank" rel="noopener">test.popbill.com</a>에 <b>연동회원</b>으로 가입(1단계 LinkID 입력)하고, 테스트용 공동인증서를 등록합니다(<a href="https://developers.popbill.com/customer-center/requestcert" target="_blank" rel="noopener">테스트 인증서 신청</a>). 테스트에서는 실제 발행·과금이 없습니다.</li>
+        <li><b>실제</b>: 테스트가 끝나면 팝빌에서 <b>운영 전환</b>(운영 키 발급) 후 <a href="https://www.popbill.com" target="_blank" rel="noopener">popbill.com</a>에 연동회원 가입 → <b>전자세금용(또는 범용) 공동인증서</b> 등록(PC에서) → <b>포인트 충전</b>(건당 약 200원).</li>
+        <li>인증서 등록·충전 화면은 앱 설정의 <b>🔐 공동인증서 등록 화면</b> · <b>💳 포인트 충전 화면</b> 버튼으로도 열 수 있습니다(연결된 뒤). 결제와 인증서 비밀번호 입력은 본인이 합니다.</li>
+      </ol>
+    </div>
+
+    <div class="card"><h2>3. 구글 Apps Script 중계 만들기 <span class="who done">코드 준비됨</span> <span class="who me">붙여 넣기·키 입력</span></h2>
+      <ol class="big">
+        <li><a href="https://script.google.com/home/projects/create" target="_blank" rel="noopener">script.google.com</a>에서 <b>새 프로젝트</b>를 만들고 이름을 <span class="k">전자세금계산서 팝빌 연동</span>으로 바꿉니다.</li>
+        <li>아래 <b>📋 코드 복사</b> → 편집기의 기존 내용을 지우고 붙여 넣기 → 저장.
+          <div class="row" style="margin-top:6px"><button class="btn small primary" id="cp" type="button">📋 코드 복사</button><span id="cpMsg" class="muted"></span></div>
+          <textarea id="code" readonly style="margin-top:6px;font-family:monospace;font-size:11px;min-height:140px" aria-label="연동 코드"></textarea></li>
+        <li>왼쪽 ⚙️ <b>프로젝트 설정</b> → 맨 아래 <b>스크립트 속성</b> → 아래 6개를 추가합니다.
+          <table class="p" style="margin-top:6px">
+            <tr><td>POPBILL_LINK_ID</td><td>1단계 LinkID</td></tr>
+            <tr><td>POPBILL_SECRET_KEY</td><td>1단계 SecretKey</td></tr>
+            <tr><td>CORP_NUM</td><td>내 사업자등록번호 10자리('-' 없이)</td></tr>
+            <tr><td>POPBILL_USER_ID</td><td>팝빌 회원 아이디(인증서·충전 화면용)</td></tr>
+            <tr><td>MODE</td><td>처음엔 <span class="k">TEST</span>, 실제 발행할 때 <span class="k">REAL</span></td></tr>
+            <tr><td>APP_KEY</td><td>아무 긴 문자열(예: 20자 이상 영문·숫자). 앱 설정에도 같은 값</td></tr>
+          </table></li>
+        <li>편집기 위쪽 함수 목록에서 <b>설정확인</b>을 골라 ▶ 실행 → 권한 허용 → 실행 로그에 <span class="k">auth: true</span>가 나오면 키가 맞습니다.</li>
+        <li><b>배포 → 새 배포 → 유형: 웹 앱</b>, 실행: <b>나</b>, 액세스 권한: <b>모든 사용자</b> → 배포 → <b>웹 앱 URL</b>(…/exec) 복사.<br><span class="muted">‘모든 사용자’여도 APP_KEY가 맞아야만 동작합니다.</span></li>
+      </ol>
+    </div>
+
+    <div class="card"><h2>4. 앱에 연결 <span class="who me">직접</span></h2>
+      <ol class="big">
+        <li>전자세금계산서 앱 → ⚙️ 설정 → <b>팝빌 연동</b>에 웹 앱 URL과 APP_KEY를 넣고 <b>저장하고 연결 확인</b>.</li>
+        <li>✅ 인증 성공 · ✅ 공동인증서 등록됨 · 잔여 포인트가 보이면 준비 끝.</li>
+        <li>계산서를 하나 써서 <b>🔏 발행 승인</b> → 테스트 모드에서는 “테스트 발행 성공(실제 아님)”이 나옵니다.</li>
+      </ol>
+    </div>
+
+    <div class="card"><h2>5. 실제 발행으로 바꾸기 <span class="who me">직접</span></h2>
+      <ol class="big">
+        <li>스크립트 속성의 LinkID·SecretKey를 <b>운영 키</b>로, <span class="k">MODE</span>를 <span class="k">REAL</span>로 바꿉니다.</li>
+        <li>배포 → <b>배포 관리</b> → 연필 → 버전 <b>새 버전</b> → 배포 (주소는 그대로).</li>
+        <li>앱 설정에서 <b>저장하고 연결 확인</b>을 다시 눌러 “실제 발행(REAL)”으로 바뀐 것을 확인합니다.</li>
+        <li>실제 모드에서는 계산서마다 문서번호가 고정되어, 버튼을 두 번 눌러도 두 번 발행되지 않습니다.</li>
+      </ol>
+    </div>
+
+    <div class="card"><h2>알아 두기</h2>
+      <ul class="steps">
+        <li>발행 취소·수정발행은 아직 앱에 없습니다. 필요하면 팝빌 사이트에서 하세요.</li>
+        <li>발급기한(공급한 달의 다음 달 10일)이 지나면 팝빌이 발행을 거절할 수 있습니다.</li>
+        <li>요금·약관·인증서 종류 같은 세부 사항은 팝빌 안내가 기준입니다.</li>
+      </ul>
+    </div>
+  </main>
+  <script>
+    (async () => {
+      const ta = document.getElementById('code'), msg = document.getElementById('cpMsg');
+      try { ta.value = await (await fetch('Code.gs', { cache: 'no-cache' })).text(); } catch { ta.value = '코드를 불러오지 못했습니다. 인터넷 연결을 확인하세요.'; }
+      document.getElementById('cp').onclick = async () => {
+        try { await navigator.clipboard.writeText(ta.value); msg.textContent = '복사했습니다'; }
+        catch { ta.focus(); ta.select(); msg.textContent = '길게 눌러 전체 선택 후 복사하세요'; }
+      };
+    })();
+  </script>
+</body>
+</html>

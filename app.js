@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const APP_VERSION = '1.0.2';
+const APP_VERSION = '1.1.0';
 const BACKUP_STORES = ['invoices', 'partners', 'settings'];
 const SONTAX_PKG = 'kr.go.nts.android';
 
@@ -248,6 +248,33 @@ async function viewEdit(id, copyFrom) {
   };
 }
 
+/* ───────── 팝빌 연동(구글 Apps Script 중계) ───────── */
+// 팝빌 키는 폰에 두지 않는다. 앱은 내 Apps Script 웹 앱에만 요청하고, 스크립트가 팝빌을 부른다.
+async function callRelay(action, extra) {
+  const cfg = await getSetting('popbill', {});
+  if (!cfg.url || !cfg.key) throw new Error('설정에서 팝빌 연동 주소와 앱 키를 먼저 넣어 주세요');
+  let r;
+  try { r = await fetch(cfg.url, { method: 'POST', body: JSON.stringify({ key: cfg.key, action, ...extra }) }); }
+  catch { throw new Error('인터넷 연결이나 연동 주소를 확인하세요'); }
+  const t = await r.text();
+  let d;
+  try { d = JSON.parse(t); } catch { throw new Error('연동 스크립트 응답을 읽지 못했습니다(주소·배포 설정 확인)'); }
+  if (d.ok === false && d.error === 'denied') throw new Error('앱 키가 스크립트의 APP_KEY와 다릅니다');
+  return d;
+}
+// 계산서 → 중계 스크립트로 보낼 모양(월/일을 실제 날짜로)
+function popbillPayload(v, b, mgtKey) {
+  const y = v.date.slice(0, 4);
+  const lineDate = (md) => { const [m, d] = String(md || '').split('/').map((x) => +x); return m && d ? `${y}-${pad(m)}-${pad(d)}` : v.date; };
+  return {
+    mgtKey, date: v.date, kind: v.kind, purpose: v.purpose, note: v.note || '',
+    supplier: { bizNo: digits(b.bizNo), name: b.name, ceo: b.ceo, addr: b.addr || '', type: b.type || '', item: b.item || '' },
+    partner: { bizNo: digits(v.partner.bizNo), name: v.partner.name, ceo: v.partner.ceo, email: v.partner.email || '', addr: v.partner.addr || '', type: v.partner.type || '', item: v.partner.item || '' },
+    lines: v.lines.map((l) => ({ date: lineDate(l.md), name: l.name, spec: l.spec || '', qty: l.qty, price: l.price, supply: l.supply, tax: l.tax })),
+    totals: sums(v),
+  };
+}
+
 /* ───────── 보기: 검사 → 손택스 발행 → 승인번호 기록 ───────── */
 function sontaxOpen() {
   const fallback = `https://play.google.com/store/apps/details?id=${SONTAX_PKG}`;
@@ -269,6 +296,10 @@ async function viewInvoice(id) {
   const { errors, warnings } = checkInvoice(v, b);
   const done = v.status === '발행완료';
   const copied = new Set(v.copied || []);
+  const pb = await getSetting('popbill', {});
+  const pbOn = !!(pb.url && pb.key);
+  // 팝빌 발행에 더 필요한 것: 공급받는자 대표자 성명(필수)
+  const pbErrors = pbOn && !P.ceo ? ['팝빌 발행에는 공급받는자 대표자 성명이 꼭 필요합니다 (✏️ 고치기)'] : [];
   // 손택스 '건별 발급' 화면에 넣는 순서대로
   const rows = [
     ['p_no', '공급받는자 등록번호', fmtBizNo(P.bizNo), digits(P.bizNo)],
@@ -294,10 +325,16 @@ async function viewInvoice(id) {
         <tfoot><tr><th></th><th>합계 ${won(T.total)}</th><th>${num(T.supply)}</th><th>${num(T.tax)}</th></tr></tfoot></table>
       ${done ? `<div class="okbox">✅ 발행완료 ${esc(fmtDate(v.issuedAt || ''))}${v.ntsNo ? `<br>승인번호 ${esc(v.ntsNo)}` : ''}</div>` : ''}</div>
     ${done ? '' : `<div class="card"><h2>1. 검사</h2>
-      ${errors.length ? `<div class="errbox" role="alert" style="margin-top:0"><b>고쳐야 발행할 수 있습니다 (${errors.length})</b><ul>${errors.map((e) => `<li>${esc(e)}</li>`).join('')}</ul></div>` : '<div class="okbox" style="margin-top:0">✅ 검사 통과 — 손택스에서 발행할 준비가 됐습니다</div>'}
+      ${errors.length ? `<div class="errbox" role="alert" style="margin-top:0"><b>고쳐야 발행할 수 있습니다 (${errors.length})</b><ul>${errors.map((e) => `<li>${esc(e)}</li>`).join('')}</ul></div>` : '<div class="okbox" style="margin-top:0">✅ 검사 통과 — 발행할 준비가 됐습니다</div>'}
       ${warnings.length ? `<div class="warnlist"><b>확인하세요 (${warnings.length})</b><ul>${warnings.map((e) => `<li>${esc(e)}</li>`).join('')}</ul></div>` : ''}
       ${errors.length ? `<a class="btn primary block" href="#/edit/${v.id}" style="margin-top:10px">✏️ 고치러 가기</a>` : ''}</div>
-    ${errors.length ? '' : `<div class="card"><h2>2. 손택스에서 발행</h2>
+    ${errors.length ? '' : `${pbOn ? `<div class="card"><h2>2. 팝빌로 바로 발행 ${pb.mode === 'REAL' ? '<span class="badge s-발행완료">실제</span>' : '<span class="badge s-작성중">테스트</span>'}</h2>
+      ${pbErrors.length ? `<div class="errbox" style="margin-top:0"><ul>${pbErrors.map((e) => `<li>${esc(e)}</li>`).join('')}</ul></div>` : `
+      <div class="muted" style="font-size:13px">${pb.mode === 'REAL' ? '승인하면 팝빌에 등록한 공동인증서로 전자서명되어 <b>국세청 발행</b>되고 거래처 이메일로 발송됩니다. 건당 팝빌 포인트가 차감됩니다.' : '지금은 <b>테스트 모드</b>입니다. 승인해도 실제 국세청 발행은 되지 않습니다.'}</div>
+      <button class="btn primary block" id="v_pb" type="button" style="margin-top:10px;min-height:54px;font-size:17px">🔏 발행 승인 (${won(T.total)})</button>
+      ${(v.pbTests || []).length ? `<div class="muted" style="font-size:12px;margin-top:6px">테스트 발행 ${v.pbTests.length}번 성공 (마지막 ${esc(v.pbTests[v.pbTests.length - 1].nts || '')})</div>` : ''}`}</div>
+      <details class="card"><summary><b>손택스로 직접 발행 (무료)</b></summary><div style="margin-top:10px">` : `<a class="card" href="#/settings" style="display:block;text-decoration:none;font-size:13px">💡 ⚙️ 설정에서 <b>팝빌 연동</b>을 하면 버튼 한 번으로 발행할 수 있습니다 ›</a>`}
+    <div class="card"><h2>${pbOn ? '' : '2. '}손택스에서 발행</h2>
       <ol class="steps"><li>아래 <b>📱 손택스 열기</b> → 로그인(간편인증·공동인증서)</li>
         <li>전체메뉴 → <b>계산서·영수증·카드</b> → <b>전자(세금)계산서 발급</b> → <b>건별 발급</b> (화면 이름은 업데이트로 조금 다를 수 있음)</li>
         <li>아래 칸을 하나씩 <b>📋 복사</b>해서 같은 칸에 붙여 넣기 (복사한 칸은 줄이 그어짐)</li>
@@ -308,7 +345,7 @@ async function viewInvoice(id) {
       <button class="btn small" id="v_reset" type="button" style="margin-top:6px">복사 표시 지우기</button></div>
     <div class="card"><h2>3. 발행 기록</h2>
       <label for="v_nts">승인번호 (손택스 발급 완료 화면에 나옴)</label><input id="v_nts" inputmode="numeric" placeholder="예: 20261124-10000000-00000000" value="${esc(v.ntsNo || '')}">
-      <button class="btn primary block" id="v_done" type="button" style="margin-top:10px">✅ 발행완료로 표시</button></div>`}`}
+      <button class="btn primary block" id="v_done" type="button" style="margin-top:10px">✅ 발행완료로 표시</button></div>${pbOn ? '</div></details>' : ''}`}`}
     <div class="row"><a class="btn block" href="#/copy/${v.id}">📄 복사해서 새로</a>${done ? `<button class="btn block" id="v_undo" type="button">↩ 작성중으로</button>` : `<a class="btn block" href="#/edit/${v.id}">✏️ 고치기</a>`}<button class="btn block danger" id="v_del" type="button">🗑 삭제</button></div>
     <div class="card" style="margin-top:12px"><h2>기록</h2>${(v.log || []).slice().reverse().map((x) => `<div class="muted" style="font-size:13px">${esc(new Date(x.at).toLocaleString('ko-KR'))} · ${esc(x.what)}</div>`).join('') || '<div class="muted">없음</div>'}</div>`;
 
@@ -320,6 +357,33 @@ async function viewInvoice(id) {
     return out;
   };
   if ($('#v_open')) $('#v_open').onclick = async () => { await save({}, '손택스 열기'); sontaxOpen(); };
+  if ($('#v_pb')) $('#v_pb').onclick = async () => {
+    const real = pb.mode === 'REAL';
+    const msg = `${real ? '⚠️ 실제 국세청 발행' : '테스트 발행(실제 아님)'}\n\n거래처: ${P.name} (${fmtBizNo(P.bizNo)})\n작성일자: ${v.date} · ${v.kind} · ${v.purpose}\n공급가액 ${won(T.supply)} + 세액 ${won(T.tax)}\n합계 ${won(T.total)}\n${real ? '\n발행하면 되돌리려면 수정발행이 필요합니다. 발행할까요?' : '\n테스트로 보낼까요?'}`;
+    if (!confirm(msg)) return;
+    const bt = $('#v_pb'); bt.disabled = true; bt.textContent = '발행 중… (창을 닫지 마세요)';
+    // 실제 발행은 계산서마다 문서번호를 고정해 두 번 발행되지 않게 한다. 테스트는 매번 새 번호
+    const mgtKey = real ? `TI${digits(v.no)}-${v.id.slice(-8)}` : `TS${Date.now().toString(36)}-${v.id.slice(-6)}`;
+    await save({}, `팝빌 ${real ? '발행' : '테스트 발행'} 요청`);
+    try {
+      const d = await callRelay('issue', { invoice: popbillPayload(v, b, mgtKey) });
+      if (!d.ok) throw new Error(d.error);
+      if (d.mode !== pb.mode) toast(`스크립트 모드가 ${d.mode}입니다(설정에서 연결 확인 다시)`);
+      const nts = d.ntsConfirmNum ? `${d.ntsConfirmNum.slice(0, 8)}-${d.ntsConfirmNum.slice(8, 16)}-${d.ntsConfirmNum.slice(16)}` : '';
+      if (d.mode === 'REAL') {
+        await save({ status: '발행완료', ntsNo: nts, issuedAt: nowISO(), via: '팝빌', mgtKey: d.mgtKey }, `팝빌 발행 완료 · 승인번호 ${nts}`);
+        alert(`✅ 발행 완료\n승인번호 ${nts}\n거래처 이메일로 발송됐습니다.`);
+      } else {
+        const cur = await DB.get('invoices', id);
+        await save({ pbTests: [...(cur.pbTests || []), { at: nowISO(), nts }] }, `팝빌 테스트 발행 성공 · 승인번호 ${nts} (실제 아님)`);
+        alert(`✅ 테스트 발행 성공 (실제 국세청 발행 아님)\n승인번호 ${nts}`);
+      }
+    } catch (e) {
+      await save({}, `팝빌 발행 실패: ${e.message}`);
+      alert('⚠️ 발행하지 못했습니다\n\n' + e.message);
+    }
+    render();
+  };
   view().querySelectorAll('[data-copy]').forEach((bt) => { bt.onclick = async () => {
     const r = rows.find((x) => x[0] === bt.dataset.copy); if (!r) return;
     const val = r[3] ?? r[2];
@@ -369,9 +433,20 @@ async function viewPartners() {
 }
 
 /* ───────── 설정: 공급자 정보·백업 ───────── */
+function pbStatusHTML(s) {
+  const row = (ok, t) => `<div style="font-size:14px">${ok ? '✅' : '⚠️'} ${t}</div>`;
+  return `<div class="${s.auth && s.cert ? 'okbox' : 'warnlist'}" style="margin-top:0;font-weight:600">
+    ${row(true, `모드: <b>${s.mode === 'REAL' ? '실제 발행(REAL)' : '테스트(TEST) — 실제 발행 안 됨'}</b>`)}
+    ${row(s.auth, s.auth ? `팝빌 인증 성공 · 사업자 ${esc(s.corp || '')}` : `팝빌 인증 실패: ${esc(s.authError || '')}`)}
+    ${s.auth ? row(s.cert, s.cert ? `공동인증서 등록됨${s.certExpire ? ` (만료 ${esc(s.certExpire.slice(0, 4))}.${esc(s.certExpire.slice(4, 6))}.${esc(s.certExpire.slice(6, 8))})` : ''}` : `공동인증서 확인 필요: ${esc(s.certMsg || '')}`) : ''}
+    ${s.auth && s.point != null ? row(s.point >= (s.unitCost || 0), `잔여 포인트 ${num(s.point)} · 발행 단가 ${s.unitCost != null ? num(s.unitCost) : '?'}`) : ''}
+    <div class="muted" style="font-size:12px;margin-top:4px">확인 ${esc(new Date(s.checkedAt).toLocaleString('ko-KR'))}</div></div>`;
+}
+
 async function viewSettings() {
   setTitle('설정');
   const b = await bizInfo();
+  const pb = await getSetting('popbill', {});
   const last = await getSetting('lastBackup', null);
   view().innerHTML = `<div class="card"><h2>내 사업자 정보 <span class="muted">(공급자)</span></h2>
       <div class="muted" style="font-size:13px">손택스에 로그인하면 공급자 칸은 자동으로 채워집니다. 여기 정보는 검사(번호 확인)와 기록용입니다.</div>
@@ -380,6 +455,13 @@ async function viewSettings() {
       <label for="s_addr">사업장 주소</label><input id="s_addr" value="${esc(b.addr || '')}">
       <div class="grid2"><div><label for="s_type">업태</label><input id="s_type" value="${esc(b.type || '')}"></div><div><label for="s_item">종목</label><input id="s_item" value="${esc(b.item || '')}"></div></div>
       <button class="btn primary block" id="s_save" type="button" style="margin-top:12px">💾 저장</button></div>
+    <div class="card"><h2>팝빌 연동 <span class="muted">(버튼 한 번 발행, 건당 포인트)</span></h2>
+      <div class="muted" style="font-size:13px">구글 Apps Script에 올린 연동 스크립트의 웹 앱 주소와, 스크립트 속성 APP_KEY와 같은 값을 넣으세요. 팝빌 키는 스크립트에만 있고 폰에는 저장되지 않습니다. <a href="popbill/" target="_blank" rel="noopener">준비 순서 보기</a></div>
+      <label for="pb_url">연동 웹 앱 주소</label><input id="pb_url" value="${esc(pb.url || '')}" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off">
+      <label for="pb_key">앱 키 (APP_KEY)</label><input id="pb_key" type="password" value="${esc(pb.key || '')}" autocomplete="off">
+      <div class="row wrap" style="margin-top:10px"><button class="btn primary" id="pb_save" type="button">저장하고 연결 확인</button>${pb.url ? '<button class="btn danger" id="pb_off" type="button">연동 끄기</button>' : ''}</div>
+      <div id="pb_res" style="margin-top:8px">${pb.checkedAt ? pbStatusHTML(pb) : ''}</div>
+      ${pb.url ? '<div class="row wrap" style="margin-top:8px"><button class="btn small" id="pb_cert" type="button">🔐 공동인증서 등록 화면</button><button class="btn small" id="pb_charge" type="button">💳 포인트 충전 화면</button></div>' : ''}</div>
     <div class="card"><h2>알아 두기</h2><ul class="steps">
       <li>발급기한: 공급한 달의 <b>다음 달 10일</b>까지</li>
       <li>손택스·홈택스에서 발급하면 국세청 전송과 거래처 이메일 발송은 자동입니다</li>
@@ -399,6 +481,30 @@ async function viewSettings() {
     if (out.bizNo && !bizNoValid(out.bizNo) && !confirm('사업자등록번호가 맞지 않는 번호입니다. 그래도 저장할까요?')) return;
     await setSetting('biz', out); toast('저장했습니다');
   };
+  $('#pb_save').onclick = async () => {
+    const url = $('#pb_url').value.trim(), key = $('#pb_key').value.trim();
+    if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url)) { alert('연동 주소는 https://script.google.com/macros/s/…/exec 모양이어야 합니다'); return; }
+    if (key.length < 8) { alert('앱 키는 8자 이상이어야 합니다'); return; }
+    await setSetting('popbill', { url, key });
+    $('#pb_res').innerHTML = '<div class="muted">연결 확인 중…</div>';
+    try {
+      const d = await callRelay('ping');
+      if (!d.ok) throw new Error(d.error || '연결 실패');
+      const s = { url, key, ...d, checkedAt: nowISO() };
+      delete s.ok;
+      await setSetting('popbill', s);
+      $('#pb_res').innerHTML = pbStatusHTML(s);
+      toast('연결 확인 완료');
+    } catch (e) { $('#pb_res').innerHTML = `<div class="errbox" style="margin-top:0">${esc(e.message)}</div>`; }
+  };
+  if ($('#pb_off')) $('#pb_off').onclick = async () => { if (!confirm('팝빌 연동을 끌까요? (손택스 발행은 그대로 쓸 수 있습니다)')) return; await setSetting('popbill', {}); render(); };
+  const openPopup = async (action) => {
+    const w = window.open('', '_blank');
+    try { const d = await callRelay(action); if (!d.ok) throw new Error(d.error); if (w) w.location.href = d.url; else location.href = d.url; }
+    catch (e) { if (w) w.close(); alert('열지 못했습니다: ' + e.message); }
+  };
+  if ($('#pb_cert')) $('#pb_cert').onclick = () => openPopup('certUrl');
+  if ($('#pb_charge')) $('#pb_charge').onclick = () => openPopup('chargeUrl');
   $('#s_export').onclick = exportBackup;
   $('#s_import').onchange = async (e) => {
     const f = e.target.files[0]; e.target.value = '';
@@ -424,6 +530,7 @@ async function viewSettings() {
 async function exportBackup() {
   const stores = {};
   for (const s of BACKUP_STORES) stores[s] = await DB.all(s);
+  stores.settings = stores.settings.filter((x) => x.key !== 'popbill'); // 연동 앱 키는 백업 파일에 넣지 않음
   const blob = new Blob([JSON.stringify({ app: 'tax-invoice', version: APP_VERSION, at: nowISO(), stores })], { type: 'application/json' });
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `전자세금계산서-백업-${todayStr()}.json`; a.click();
   await setSetting('lastBackup', nowISO()); toast('백업 파일을 받았습니다');
