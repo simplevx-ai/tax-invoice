@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const APP_VERSION = '1.2.1';
+const APP_VERSION = '1.2.2';
 const BACKUP_STORES = ['invoices', 'partners', 'settings'];
 const SONTAX_PKG = 'kr.go.nts.android';
 
@@ -580,7 +580,7 @@ async function viewSettings() {
       <button class="btn primary block" id="s_export" type="button" style="margin-top:10px">⬇ 백업 파일 받기</button>
       <label class="btn block" style="margin-top:8px;color:var(--ink)">⬆ 백업 파일로 복원<input id="s_import" type="file" accept="application/json,.json" hidden></label>
       <div class="row" style="margin-top:8px"><select id="s_y" style="flex:1">${[...new Set([todayStr().slice(0, 4), String(+todayStr().slice(0, 4) - 1)])].map((y) => `<option>${y}</option>`).join('')}</select><button class="btn" id="s_csv" type="button">⬇ 연간 엑셀(CSV)</button></div></div>
-    <div class="card"><h2>앱 정보</h2><div class="muted">전자세금계산서 v${APP_VERSION}<br>폰 홈 화면에 추가: 크롬 ⋮ → '홈 화면에 추가' 또는 '앱 설치'</div></div>`;
+    <div class="card"><h2>앱 정보</h2><div class="muted">전자세금계산서 v${APP_VERSION}<br>폰 홈 화면에 추가: 크롬 ⋮ → '홈 화면에 추가' 또는 '앱 설치'</div>${updButton(APP_VERSION)}</div>`;
   const noMsg = () => { const d = digits($('#s_no').value); $('#s_noMsg').textContent = !d ? '' : bizNoValid(d) ? '✅ 올바른 번호 형식' : '⚠️ 맞지 않는 번호입니다'; };
   $('#s_no').oninput = noMsg; noMsg();
   $('#s_save').onclick = async () => {
