@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.2.1';
 const BACKUP_STORES = ['invoices', 'partners', 'settings'];
 const SONTAX_PKG = 'kr.go.nts.android';
 
@@ -310,10 +310,20 @@ function parsePartner(text) {
 async function callRelay(action, extra) {
   const cfg = await getSetting('popbill', {});
   if (!cfg.url || !cfg.key) throw new Error('설정에서 팝빌 연동 주소와 앱 키를 먼저 넣어 주세요');
-  let r;
-  try { r = await fetch(cfg.url, { method: 'POST', body: JSON.stringify({ key: cfg.key, action, ...extra }) }); }
-  catch { throw new Error('인터넷 연결이나 연동 주소를 확인하세요'); }
-  const t = await r.text();
+  // 구글 스크립트 첫 응답은 10~20초 걸릴 수 있음 → 45초까지 기다림. 발행(issue)은 두 번 나가면 안 되므로 재시도 안 함, 확인(ping 등)만 한 번 더
+  const once = async () => {
+    const ac = new AbortController(), timer = setTimeout(() => ac.abort(), 45000);
+    try { const r = await fetch(cfg.url, { method: 'POST', body: JSON.stringify({ key: cfg.key, action, ...extra }), signal: ac.signal }); return await r.text(); }
+    finally { clearTimeout(timer); }
+  };
+  let t;
+  try { t = await once(); }
+  catch (e) {
+    if (action !== 'issue') { try { t = await once(); } catch (e2) { e = e2; } }
+    if (t == null) throw new Error(e && e.name === 'AbortError'
+      ? (action === 'issue' ? '연결이 너무 느립니다(45초). 발행됐는지 모르니 다시 누르기 전에 팝빌·홈택스에서 발행 여부를 먼저 확인하세요' : '연동 스크립트 연결이 너무 느립니다(45초). 잠시 뒤 다시 시도하세요')
+      : '인터넷 연결이나 연동 주소를 확인하세요');
+  }
   let d;
   try { d = JSON.parse(t); } catch { throw new Error('연동 스크립트 응답을 읽지 못했습니다(주소·배포 설정 확인)'); }
   if (d.ok === false && d.error === 'denied') throw new Error('앱 키가 스크립트의 APP_KEY와 다릅니다');
