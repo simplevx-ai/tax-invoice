@@ -176,3 +176,12 @@ table.lines th, table.lines td { border-bottom: 1px solid var(--line); padding: 
 table.lines th:first-child, table.lines td:first-child, table.lines th:nth-child(2), table.lines td:nth-child(2) { text-align: left; }
 .s-작성중 { color: #B26B00; } .s-발행완료 { color: var(--green); } .s-취소 { color: var(--muted); }
 .line-card { background: var(--bg); border: 1px solid var(--line); border-radius: 12px; padding: 10px; margin: 6px 0; }
+
+/* v1.2.0: 발행완료 표시·한꺼번에 넣기·순서대로 복사 */
+.item.issued { border-left: 5px solid #1F9D63; background: rgba(31, 157, 99, .07); }
+.item .issuedline { margin-top: 4px; font-size: 12px; font-weight: 700; color: #1F9D63; }
+.pastebox { border: 1px dashed var(--line); border-radius: 10px; padding: 8px 10px; margin: 8px 0; }
+.pastebox textarea { width: 100%; margin-top: 6px; font-size: 14px; box-sizing: border-box; }
+.nextcopy { margin-top: 10px; }
+.nextcopy .btn { min-height: 52px; font-size: 16px; }
+.nextcopy .btn:disabled { opacity: .7; }

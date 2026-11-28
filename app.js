@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 const BACKUP_STORES = ['invoices', 'partners', 'settings'];
 const SONTAX_PKG = 'kr.go.nts.android';
 
@@ -117,7 +117,7 @@ async function viewList() {
   setTitle('전자세금계산서');
   const [vs, b] = await Promise.all([DB.all('invoices'), bizInfo()]);
   vs.sort((a, c) => (c.date || '').localeCompare(a.date || '') || (c.createdAt || '').localeCompare(a.createdAt || ''));
-  let ym = sessionStorage.getItem('tiM') || monthStr(), q = '';
+  let ym = sessionStorage.getItem('tiM') || monthStr(), q = '', st = sessionStorage.getItem('tiSt') || 'all';
   const today = todayStr();
   const late = vs.filter((v) => v.status === '작성중' && validDate(v.date) && today > deadlineOf(v.date));
   const soon = vs.filter((v) => v.status === '작성중' && validDate(v.date) && today <= deadlineOf(v.date));
@@ -128,12 +128,18 @@ async function viewList() {
     $('#ls_sum').innerHTML = `<div class="grid2" style="grid-template-columns:repeat(3,1fr)"><div><div class="muted">공급가액</div><b style="font-size:18px">${won(S(done, 'supply'))}</b></div><div><div class="muted">세액</div><b style="font-size:18px">${won(S(done, 'tax'))}</b></div><div><div class="muted">발행</div><b style="font-size:18px">${done.length}건</b></div></div>
       <div class="muted" style="margin-top:6px;font-size:12px">발행완료로 표시한 것만 합칩니다 · 작성중 ${inM.length - done.length}건</div>`;
     const s = q.trim(), sd = digits(s);
-    const L = (s ? vs : vs.filter((v) => (v.date || '').startsWith(ym))).filter((v) => !s || (v.partner?.name || '').includes(s) || (sd && digits(v.partner?.bizNo).includes(sd)) || (v.lines || []).some((l) => (l.name || '').includes(s)) || (v.ntsNo || '').includes(s));
+    const L0 = (s ? vs : vs.filter((v) => (v.date || '').startsWith(ym))).filter((v) => !s || (v.partner?.name || '').includes(s) || (sd && digits(v.partner?.bizNo).includes(sd)) || (v.lines || []).some((l) => (l.name || '').includes(s)) || (v.ntsNo || '').includes(s));
+    const cnt = { all: L0.length, done: L0.filter((v) => v.status === '발행완료').length };
+    cnt.wait = cnt.all - cnt.done;
+    const L = L0.filter((v) => st === 'all' || (st === 'done' ? v.status === '발행완료' : v.status !== '발행완료'));
+    $('#ls_st').innerHTML = [['all', '전체'], ['wait', '📝 발행 전'], ['done', '✅ 발행완료']].map(([k, n]) => `<button class="chip${st === k ? ' on' : ''}" data-st="${k}" type="button">${n} ${cnt[k]}</button>`).join('');
+    $('#ls_st').querySelectorAll('[data-st]').forEach((b) => { b.onclick = () => { st = b.dataset.st; sessionStorage.setItem('tiSt', st); draw(); }; });
     $('#ls_list').innerHTML = L.map((v) => {
-      const T = sums(v);
-      return `<a class="item" href="#/i/${v.id}"><div class="row spread"><span class="t">${esc(v.partner?.name || '거래처 없음')}</span><span class="badge s-${esc(v.status)}">${esc(v.status)}</span></div>
-        <div class="row spread muted"><span>${esc(fmtDate(v.date))} · ${esc((v.lines || [])[0]?.name || '')}${(v.lines || []).length > 1 ? ` 외 ${v.lines.length - 1}` : ''}</span><b style="color:var(--ink)">${won(T.total)}</b></div></a>`;
-    }).join('') || `<div class="muted">${s ? '찾는 계산서가 없습니다.' : '이 달에 쓴 계산서가 없습니다.'}</div>`;
+      const T = sums(v), isDone = v.status === '발행완료';
+      return `<a class="item${isDone ? ' issued' : ''}" href="#/i/${v.id}"><div class="row spread"><span class="t">${isDone ? '✅ ' : ''}${esc(v.partner?.name || '거래처 없음')}</span><span class="badge s-${esc(v.status)}">${esc(v.status)}</span></div>
+        <div class="row spread muted"><span>${esc(fmtDate(v.date))} · ${esc((v.lines || [])[0]?.name || '')}${(v.lines || []).length > 1 ? ` 외 ${v.lines.length - 1}` : ''}</span><b style="color:var(--ink)">${won(T.total)}</b></div>
+        ${isDone ? `<div class="issuedline">발행 ${esc(fmtDate((v.issuedAt || '').slice(0, 10)))}${v.via === '팝빌' ? ' · 팝빌' : ''}${v.ntsNo ? ` · 승인번호 …${esc(digits(v.ntsNo).slice(-8))}` : ' · 승인번호 없음'}</div>` : ''}</a>`;
+    }).join('') || `<div class="muted">${s ? '찾는 계산서가 없습니다.' : st === 'done' ? '발행완료로 표시한 계산서가 없습니다.' : st === 'wait' ? '발행 기다리는 계산서가 없습니다.' : '이 달에 쓴 계산서가 없습니다.'}</div>`;
   };
   view().innerHTML = `
     ${!(bizNoValid(b.bizNo) && b.name) ? '<a class="card warnbox" href="#/settings" style="display:block;text-decoration:none">처음이세요? ⚙️ 설정에서 내 사업자 정보(공급자)를 먼저 넣어 주세요 ›</a>' : ''}
@@ -142,6 +148,7 @@ async function viewList() {
     <div class="row" style="margin-bottom:10px"><input type="month" id="ls_m" value="${ym}" style="flex:1"><a class="btn primary" href="#/new">✍️ 새로 쓰기</a></div>
     <div class="card hero" id="ls_sum"></div>
     <input id="ls_q" placeholder="거래처·사업자번호·품목·승인번호로 찾기 (전체 기간)" style="margin-bottom:8px">
+    <div class="chips" id="ls_st"></div>
     <div class="card"><div id="ls_list"></div></div>`;
   $('#ls_m').onchange = (e) => { ym = e.target.value || monthStr(); sessionStorage.setItem('tiM', ym); draw(); };
   $('#ls_q').oninput = (e) => { q = e.target.value; draw(); };
@@ -165,6 +172,10 @@ async function viewEdit(id, copyFrom) {
       <label>영수 / 청구</label><div class="seg" role="radiogroup" aria-label="영수 청구">${['청구', '영수'].map((x) => `<label><input type="radio" name="e_pur" value="${x}"${v.purpose === x ? ' checked' : ''}><span>${x === '청구' ? '청구 (아직 안 받음)' : '영수 (이미 받음)'}</span></label>`).join('')}</div></div>
     <div class="card"><h2>공급받는자 (거래처)</h2>
       ${partners.length ? `<select id="e_pick"><option value="">저장된 거래처에서 고르기</option>${partners.map((p) => `<option value="${p.id}">${esc(p.name)} · ${esc(fmtBizNo(p.bizNo))}</option>`).join('')}</select>` : '<div class="muted" style="font-size:13px">처음 넣은 거래처는 저장할 때 자동으로 기억됩니다.</div>'}
+      <details class="pastebox"${P.bizNo ? '' : ' open'}><summary><b>📋 한꺼번에 넣기</b> <span class="muted" style="font-size:12px">카톡·문자로 받은 사업자 정보를 통째로 붙여 넣기</span></summary>
+        <textarea id="p_paste" rows="4" placeholder="예)\n상호: 행복인테리어\n사업자등록번호: 123-45-67890\n대표자: 홍길동\n이메일: abc@naver.com\n주소: 경산시 …\n업태: 건설업 / 종목: 실내건축"></textarea>
+        <div class="row" style="margin-top:6px"><button class="btn small" id="p_clip" type="button">📥 복사한 글 붙여넣기</button><button class="btn small primary" id="p_fill" type="button">✨ 칸에 자동으로 채우기</button></div>
+        <div id="p_pasteMsg" class="muted" style="font-size:12px;margin-top:4px"></div></details>
       <label for="p_no">사업자등록번호</label><input id="p_no" inputmode="numeric" value="${esc(fmtBizNo(P.bizNo))}" placeholder="000-00-00000"><div id="p_noMsg" class="muted" style="font-size:12px"></div>
       <div class="grid2"><div><label for="p_name">상호</label><input id="p_name" value="${esc(P.name)}"></div><div><label for="p_ceo">대표자 성명</label><input id="p_ceo" value="${esc(P.ceo)}"></div></div>
       <label for="p_email">이메일 (계산서 받는 곳)</label><input id="p_email" type="email" inputmode="email" value="${esc(P.email)}">
@@ -224,6 +235,22 @@ async function viewEdit(id, copyFrom) {
     $('#p_no').value = fmtBizNo(p.bizNo); $('#p_name').value = p.name || ''; $('#p_ceo').value = p.ceo || ''; $('#p_email').value = p.email || '';
     $('#p_addr').value = p.addr || ''; $('#p_type').value = p.type || ''; $('#p_item').value = p.item || ''; noMsg();
   };
+  // 통째로 붙여 넣은 사업자 정보 → 칸별로 채우기(이미 쓴 칸도 새 값으로 바꿈, 못 찾은 칸은 그대로)
+  const fillFromText = (t) => {
+    const f = parsePartner(t), got = [];
+    const set = (id, val, name) => { if (val) { $('#' + id).value = val; got.push(name); } };
+    set('p_no', f.bizNo ? fmtBizNo(f.bizNo) : '', '사업자번호'); set('p_name', f.name, '상호'); set('p_ceo', f.ceo, '대표자'); set('p_email', f.email, '이메일');
+    set('p_addr', f.addr, '주소'); set('p_type', f.type, '업태'); set('p_item', f.item, '종목');
+    if (f.addr || f.type || f.item) view().querySelector('#p_addr').closest('details').open = true;
+    noMsg();
+    $('#p_pasteMsg').innerHTML = got.length ? `✅ 채움: ${got.join(', ')} — 맞는지 한 번 확인하세요` : '<span style="color:var(--red)">찾은 내용이 없습니다. "상호: …" 처럼 이름표가 있으면 잘 읽습니다.</span>';
+    if (got.length) toast(`${got.length}칸 채움`);
+  };
+  $('#p_fill').onclick = () => fillFromText($('#p_paste').value);
+  $('#p_clip').onclick = async () => {
+    try { const t = await navigator.clipboard.readText(); if (!t.trim()) { toast('복사한 글이 없습니다'); return; } $('#p_paste').value = t; fillFromText(t); }
+    catch { toast('붙여넣기 권한이 없어요. 위 칸을 길게 눌러 붙여 넣으세요'); $('#p_paste').focus(); }
+  };
   drawLines();
 
   $('#e_save').onclick = async () => {
@@ -246,6 +273,36 @@ async function viewEdit(id, copyFrom) {
     toast('저장했습니다');
     location.replace(`#/i/${out.id}`);
   };
+}
+
+/* 사업자 정보 글 읽기: "상호: …", "대표자 홍길동", 사업자번호·이메일 모양을 찾는다 */
+function parsePartner(text) {
+  const t = String(text || '').replace(/\r/g, ''), f = {};
+  const bn = t.match(/(?<!\d)(\d{3})\s*[-.]?\s*(\d{2})\s*[-.]?\s*(\d{5})(?!\d)/);
+  if (bn) f.bizNo = bn[1] + bn[2] + bn[3];
+  const em = t.match(/[\w.+-]+@[\w-]+(\.[\w-]+)+/);
+  if (em) f.email = em[0];
+  // 이름표 → 칸. 한 줄에 "업태: 건설 / 종목: 인테리어"처럼 여러 개가 있어도 나눠 읽음
+  const LABELS = [
+    ['name', /상\s*호(?:\s*\(\s*법인명\s*\))?|법\s*인\s*명|회\s*사\s*명|업\s*체\s*명|상호명/],
+    ['ceo', /대\s*표\s*자(?:\s*성\s*명)?|대\s*표(?:\s*이사)?|성\s*명/],
+    ['addr', /사업장\s*(?:소재지|주소)|소\s*재\s*지|주\s*소/],
+    ['type', /업\s*태/], ['item', /종\s*목/],
+  ];
+  const any = new RegExp(`(${LABELS.map((l) => l[1].source).join('|')}|사업자\\s*(?:등록)?\\s*번호|등록\\s*번호|이\\s*메\\s*일|e-?mail|전\\s*화|연락처|휴대폰|핸드폰|계\\s*좌)\\s*[:：)\\]]?\\s*`, 'gi');
+  for (const line of t.split('\n')) {
+    const marks = [...line.matchAll(any)];
+    marks.forEach((m, i) => {
+      const val = line.slice(m.index + m[0].length, i + 1 < marks.length ? marks[i + 1].index : undefined).replace(/^[\s:：,/|-]+|[\s,/|]+$/g, '').trim();
+      if (!val) return;
+      const hit = LABELS.find(([, re]) => new RegExp(`^(?:${re.source})\\s*[:：)\\]]?\\s*$`, 'i').test(m[0].trim()) || new RegExp(`^(?:${re.source})`, 'i').test(m[1]));
+      if (hit && !f[hit[0]]) f[hit[0]] = val.slice(0, 80);
+    });
+  }
+  // 이름표 없이 '(주)○○' 줄만 있을 때
+  if (!f.name) { const co = t.split('\n').map((s) => s.trim()).find((s) => /\(주\)|㈜|주식회사|\(유\)|유한회사/.test(s) && !/\d{3}-?\d{2}-?\d{5}/.test(s)); if (co) f.name = co.slice(0, 60); }
+  if (f.ceo) f.ceo = f.ceo.replace(/\s*(님|대표님?)$/, '');
+  return f;
 }
 
 /* ───────── 팝빌 연동(구글 Apps Script 중계) ───────── */
@@ -278,10 +335,12 @@ function popbillPayload(v, b, mgtKey) {
 /* ───────── 보기: 검사 → 손택스 발행 → 승인번호 기록 ───────── */
 function sontaxOpen() {
   const fallback = `https://play.google.com/store/apps/details?id=${SONTAX_PKG}`;
+  // 홈 화면 앱(PWA)에서도 다른 앱이 잘 열리게 링크를 눌러서 연다
+  const go = (href) => { const a = document.createElement('a'); a.href = href; a.rel = 'noopener'; a.style.display = 'none'; document.body.appendChild(a); a.click(); setTimeout(() => a.remove(), 1000); };
   if (/Android/i.test(navigator.userAgent)) {
-    location.href = `intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=${SONTAX_PKG};S.browser_fallback_url=${encodeURIComponent(fallback)};end`;
+    go(`intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=${SONTAX_PKG};S.browser_fallback_url=${encodeURIComponent(fallback)};end`);
   } else if (/iPhone|iPad/i.test(navigator.userAgent)) {
-    location.href = 'https://apps.apple.com/kr/search?term=%EC%86%90%ED%83%9D%EC%8A%A4';
+    go('https://apps.apple.com/kr/search?term=%EC%86%90%ED%83%9D%EC%8A%A4');
   } else {
     window.open('https://www.hometax.go.kr', '_blank', 'noopener');
   }
@@ -337,14 +396,18 @@ async function viewInvoice(id) {
     <div class="card"><h2>${pbOn ? '' : '2. '}손택스에서 발행</h2>
       <ol class="steps"><li>아래 <b>📱 손택스 열기</b> → 로그인(간편인증·공동인증서)</li>
         <li>전체메뉴 → <b>계산서·영수증·카드</b> → <b>전자(세금)계산서 발급</b> → <b>건별 발급</b> (화면 이름은 업데이트로 조금 다를 수 있음)</li>
-        <li>아래 칸을 하나씩 <b>📋 복사</b>해서 같은 칸에 붙여 넣기 (복사한 칸은 줄이 그어짐)</li>
+        <li>아래 <b>📋 다음 칸 복사</b>를 누르고 → 손택스의 같은 칸에 붙여 넣기 → 다시 이 앱으로 와서 또 누르기 (순서대로 한 칸씩 넘어감, 복사한 칸은 줄이 그어짐)</li>
         <li>영수/청구는 <b>${esc(v.purpose)}</b>, 과세 구분은 <b>${esc(v.kind)}</b> 선택 → 합계 <b>${won(T.total)}</b> 맞는지 확인 → 발급(전자서명)</li>
         <li>발급 후 나오는 <b>승인번호</b>를 3번 칸에 넣고 ‘발행완료’ 누르기</li></ol>
       <button class="btn primary block" id="v_open" type="button" style="margin-top:10px">📱 손택스 열기</button>
+      <div class="nextcopy"><button class="btn primary block" id="v_next" type="button"></button><div id="v_nextMsg" class="muted" style="font-size:12px;margin-top:4px"></div></div>
+      <div class="row" style="margin-top:6px"><button class="btn small" id="v_copyP" type="button">📋 공급받는자 4칸 한꺼번에 복사</button></div>
+      <div class="muted" style="font-size:12px;margin-top:4px">💡 같은 거래처에 자주 발행하면 손택스·홈택스의 <b>거래처 등록</b>에 한 번 넣어 두세요. 그다음부터는 발급 화면의 <b>거래처 조회(검색)</b>로 공급받는자 칸이 한 번에 채워집니다(메뉴 이름은 손택스 버전에 따라 다를 수 있음).</div>
       <div style="margin-top:10px">${rows.map((r) => `<div class="copyrow${copied.has(r[0]) ? ' done' : ''}" data-row="${r[0]}"><div><div class="k">${esc(r[1])}</div><div class="v">${esc(r[2])}</div></div><button class="btn small" type="button" data-copy="${r[0]}">📋 복사</button></div>`).join('')}</div>
       <button class="btn small" id="v_reset" type="button" style="margin-top:6px">복사 표시 지우기</button></div>
-    <div class="card"><h2>3. 발행 기록</h2>
-      <label for="v_nts">승인번호 (손택스 발급 완료 화면에 나옴)</label><input id="v_nts" inputmode="numeric" placeholder="예: 20261124-10000000-00000000" value="${esc(v.ntsNo || '')}">
+    <div class="card" id="v_rec"><h2>3. 발행 기록</h2>
+      <div id="v_back" class="warnlist" hidden>📱 손택스에서 돌아왔습니다. <b>발급했다면</b> 승인번호를 복사해 와서 아래 <b>📥 승인번호 붙여넣기</b> → <b>✅ 발행완료로 표시</b>를 눌러 주세요. 그래야 목록에 발행완료로 표시됩니다.</div>
+      <label for="v_nts">승인번호 (손택스 발급 완료 화면에 나옴)</label><div class="row"><input id="v_nts" inputmode="numeric" placeholder="예: 20261124-10000000-00000000" value="${esc(v.ntsNo || '')}" style="flex:1"><button class="btn small" id="v_ntsPaste" type="button">📥 승인번호 붙여넣기</button></div>
       <button class="btn primary block" id="v_done" type="button" style="margin-top:10px">✅ 발행완료로 표시</button></div>${pbOn ? '</div></details>' : ''}`}`}
     <div class="row"><a class="btn block" href="#/copy/${v.id}">📄 복사해서 새로</a>${done ? `<button class="btn block" id="v_undo" type="button">↩ 작성중으로</button>` : `<a class="btn block" href="#/edit/${v.id}">✏️ 고치기</a>`}<button class="btn block danger" id="v_del" type="button">🗑 삭제</button></div>
     <div class="card" style="margin-top:12px"><h2>기록</h2>${(v.log || []).slice().reverse().map((x) => `<div class="muted" style="font-size:13px">${esc(new Date(x.at).toLocaleString('ko-KR'))} · ${esc(x.what)}</div>`).join('') || '<div class="muted">없음</div>'}</div>`;
@@ -384,14 +447,48 @@ async function viewInvoice(id) {
     }
     render();
   };
-  view().querySelectorAll('[data-copy]').forEach((bt) => { bt.onclick = async () => {
-    const r = rows.find((x) => x[0] === bt.dataset.copy); if (!r) return;
-    const val = r[3] ?? r[2];
-    try { await navigator.clipboard.writeText(val); toast(`${r[1]} 복사됨`); } catch { prompt('길게 눌러 복사하세요', val); }
-    copied.add(r[0]); bt.closest('.copyrow').classList.add('done');
-    await save({ copied: [...copied] });
-  }; });
+  view().querySelectorAll('[data-copy]').forEach((bt) => { bt.onclick = () => { const r = rows.find((x) => x[0] === bt.dataset.copy); if (r) copyRow(r); }; });
   if ($('#v_reset')) $('#v_reset').onclick = async () => { await save({ copied: [] }); render(); };
+  // 순서대로 한 칸씩 복사: 누를 때마다 아직 안 한 다음 칸을 복사하고 어디에 붙일지 알려 줌
+  const nextRow = () => rows.find((r) => !copied.has(r[0]));
+  const drawNext = () => {
+    const b = $('#v_next'); if (!b) return;
+    const r = nextRow();
+    b.textContent = r ? `📋 다음 칸 복사: ${r[1]}` : '✅ 모든 칸을 복사했습니다';
+    b.disabled = !r;
+    $('#v_nextMsg').textContent = r ? `${rows.length - [...copied].filter((k) => rows.some((x) => x[0] === k)).length}칸 남음 · 값: ${r[2]}` : '손택스에서 합계를 확인하고 발급하세요.';
+  };
+  const copyRow = async (r) => {
+    const val = r[3] ?? r[2];
+    try { await navigator.clipboard.writeText(val); toast(`${r[1]} 복사됨 → 손택스 같은 칸에 붙여 넣기`); } catch { prompt('길게 눌러 복사하세요', val); }
+    copied.add(r[0]); const row = view().querySelector(`.copyrow[data-row="${r[0]}"]`); if (row) row.classList.add('done');
+    await save({ copied: [...copied] }); drawNext();
+  };
+  if ($('#v_next')) { $('#v_next').onclick = () => { const r = nextRow(); if (r) copyRow(r); }; drawNext(); }
+  // 공급받는자 4칸을 한 번에(메모·카톡에 붙여 두고 보면서 넣거나, 키보드 클립보드 기록에서 골라 넣기)
+  if ($('#v_copyP')) $('#v_copyP').onclick = async () => {
+    const t = [`등록번호 ${fmtBizNo(P.bizNo)}`, `상호 ${P.name || ''}`, `성명 ${P.ceo || ''}`, `이메일 ${P.email || ''}`].join('\n');
+    try { await navigator.clipboard.writeText(t); toast('공급받는자 4칸을 한꺼번에 복사했습니다'); } catch { prompt('길게 눌러 복사하세요', t); }
+  };
+  // 승인번호 붙여넣기: 복사해 온 글에서 24자리 숫자만 찾아 넣음
+  if ($('#v_ntsPaste')) $('#v_ntsPaste').onclick = async () => {
+    try {
+      const t = await navigator.clipboard.readText(), m = t.match(/\d{8}\D?\d{8}\D?\d{8}/);
+      if (m) { const d = digits(m[0]); $('#v_nts').value = `${d.slice(0, 8)}-${d.slice(8, 16)}-${d.slice(16)}`; toast('승인번호를 넣었습니다 — 발행완료로 표시를 누르세요'); }
+      else toast('복사한 글에 24자리 승인번호가 없습니다');
+    } catch { toast('붙여넣기 권한이 없어요. 칸을 길게 눌러 붙여 넣으세요'); $('#v_nts').focus(); }
+  };
+  // 손택스에 갔다가 돌아오면 발행 기록 칸을 보여 줌
+  if ($('#v_open')) {
+    const back = async () => {
+      if (document.visibilityState !== 'visible' || !$('#v_back')) return;
+      const cur = await DB.get('invoices', id);
+      if (cur && cur.status !== '발행완료' && (cur.log || []).some((x) => x.what === '손택스 열기')) { $('#v_back').hidden = false; }
+    };
+    document.addEventListener('visibilitychange', back);
+    window.addEventListener('hashchange', () => document.removeEventListener('visibilitychange', back), { once: true });
+    if ((v.log || []).some((x) => x.what === '손택스 열기')) $('#v_back').hidden = false;
+  }
   if ($('#v_done')) $('#v_done').onclick = async () => {
     const n = $('#v_nts').value.trim(), nd = digits(n);
     if (n && nd.length !== 24) { if (!confirm(`승인번호는 보통 24자리 숫자입니다(지금 ${nd.length}자리). 그대로 저장할까요?`)) return; }
