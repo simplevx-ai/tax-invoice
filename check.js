@@ -25,11 +25,26 @@ function validDate(s) {
   const [y, m, d] = s.split('-').map(Number), t = new Date(y, m - 1, d);
   return t.getFullYear() === y && t.getMonth() === m - 1 && t.getDate() === d;
 }
-// 발급기한: 공급일(작성일자)이 속한 달의 다음 달 10일
+// 쉬는 날: 토·일, 해마다 같은 날 공휴일, 설·추석·부처님오신날·대체공휴일(연도별 목록 — 해마다 1월에 다음 해 것을 더할 것)
+// 출처: 2026·2027년 공휴일 달력(트래블로카·네이버 블로그 두 곳 대조, 2026-12-18 확인). 노동절·제헌절은 2026년부터 공휴일.
+const FIXED_HOLIDAYS = ['01-01', '03-01', '05-01', '05-05', '06-06', '07-17', '08-15', '10-03', '10-09', '12-25'];
+const YEAR_HOLIDAYS = new Set([
+  '2026-02-16', '2026-02-17', '2026-02-18', '2026-03-02', '2026-05-24', '2026-05-25', '2026-06-03', '2026-08-17',
+  '2026-09-24', '2026-09-25', '2026-09-26', '2026-10-05',
+  '2027-02-06', '2027-02-07', '2027-02-08', '2027-02-09', '2027-05-03', '2027-05-13', '2027-07-19', '2027-08-16',
+  '2027-09-14', '2027-09-15', '2027-09-16', '2027-10-04', '2027-10-11', '2027-12-27',
+]);
+const ymdOf = (t) => `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
+function isOffDay(t) {
+  const w = t.getDay(), s = ymdOf(t);
+  return w === 0 || w === 6 || FIXED_HOLIDAYS.includes(s.slice(5)) || YEAR_HOLIDAYS.has(s);
+}
+// 발급기한: 공급일(작성일자)이 속한 달의 다음 달 10일. 그날이 토·일·공휴일이면 다음 평일(국세기본법 제5조 기한 특례)
 function deadlineOf(date) {
   const [y, m] = date.split('-').map(Number);
   const t = new Date(y, m, 10); // m은 다음 달(0부터 세므로)
-  return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-10`;
+  while (isOffDay(t)) t.setDate(t.getDate() + 1);
+  return ymdOf(t);
 }
 
 function checkInvoice(v, b) {

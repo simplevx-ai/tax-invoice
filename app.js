@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const APP_VERSION = '1.2.2';
+const APP_VERSION = '1.2.3';
 const BACKUP_STORES = ['invoices', 'partners', 'settings'];
 const SONTAX_PKG = 'kr.go.nts.android';
 
@@ -144,7 +144,7 @@ async function viewList() {
   view().innerHTML = `
     ${!(bizNoValid(b.bizNo) && b.name) ? '<a class="card warnbox" href="#/settings" style="display:block;text-decoration:none">처음이세요? ⚙️ 설정에서 내 사업자 정보(공급자)를 먼저 넣어 주세요 ›</a>' : ''}
     ${late.length ? `<div class="card errbox" style="margin-top:0">⏰ 발급기한이 지난 작성중 계산서 ${late.length}건: ${late.slice(0, 3).map((v) => `<a href="#/i/${v.id}">${esc(v.partner?.name || '')} ${esc(fmtDate(v.date))}</a>`).join(', ')}</div>` : ''}
-    ${soon.length ? `<div class="card warnlist" style="margin-top:0">📝 발행 기다리는 계산서 ${soon.length}건 (기한: 공급한 달의 다음 달 10일)</div>` : ''}
+    ${soon.length ? `<div class="card warnlist" style="margin-top:0">📝 발행 기다리는 계산서 ${soon.length}건 (기한: 공급한 달의 다음 달 10일, 쉬는 날이면 다음 평일)</div>` : ''}
     <div class="row" style="margin-bottom:10px"><input type="month" id="ls_m" value="${ym}" style="flex:1"><a class="btn primary" href="#/new">✍️ 새로 쓰기</a></div>
     <div class="card hero" id="ls_sum"></div>
     <input id="ls_q" placeholder="거래처·사업자번호·품목·승인번호로 찾기 (전체 기간)" style="margin-bottom:8px">
@@ -570,7 +570,7 @@ async function viewSettings() {
       <div id="pb_res" style="margin-top:8px">${pb.checkedAt ? pbStatusHTML(pb) : ''}</div>
       ${pb.url ? '<div class="row wrap" style="margin-top:8px"><button class="btn small" id="pb_cert" type="button">🔐 공동인증서 등록 화면</button><button class="btn small" id="pb_charge" type="button">💳 포인트 충전 화면</button></div>' : ''}</div>
     <div class="card"><h2>알아 두기</h2><ul class="steps">
-      <li>발급기한: 공급한 달의 <b>다음 달 10일</b>까지</li>
+      <li>발급기한: 공급한 달의 <b>다음 달 10일</b>까지 (10일이 토·일·공휴일이면 다음 평일)</li>
       <li>손택스·홈택스에서 발급하면 국세청 전송과 거래처 이메일 발송은 자동입니다</li>
       <li>이 앱은 발행 전 작성·검사와 발행 기록을 돕는 앱입니다. 실제 발행은 손택스에서 본인 인증으로 합니다</li>
       <li>세금 판단(과세·영세율, 가산세 등)은 세무 담당자에게 확인하세요</li></ul></div>
