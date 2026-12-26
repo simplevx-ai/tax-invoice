@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const APP_VERSION = '1.2.4';
+const APP_VERSION = '1.2.5';
 const BACKUP_STORES = ['invoices', 'partners', 'settings'];
 const SONTAX_PKG = 'kr.go.nts.android';
 
@@ -253,7 +253,7 @@ async function viewEdit(id, copyFrom) {
   };
   drawLines();
 
-  $('#e_save').onclick = async () => {
+  const saveIt = async () => {
     readLines();
     const ls = lines.filter((l) => l.name || l.supply !== '').map((l) => ({ md: (l.md || '').trim(), name: (l.name || '').trim(), spec: (l.spec || '').trim(), qty: l.qty, price: l.price, supply: l.supply === '' ? 0 : Math.round(+l.supply), tax: l.tax === '' ? 0 : Math.round(+l.tax), taxEdited: !!l.taxEdited }));
     if (!ls.length) { toast('품목을 넣어 주세요'); return; }
@@ -271,8 +271,11 @@ async function viewEdit(id, copyFrom) {
       await DB.put('partners', { ...p0, ...partner, lastAt: now });
     }
     toast('저장했습니다');
-    location.replace(`#/i/${out.id}`);
+    location.replace(`#/i/${out.id}`); return true;
   };
+  // 느린 폰에서 두 번 눌러도 한 장만 저장
+  const sv = $('#e_save');
+  sv.onclick = async () => { sv.disabled = true; let ok = false; try { ok = await saveIt(); } catch (e) { alert('저장하지 못했습니다. 다시 눌러 주세요: ' + e.message); } if (!ok) sv.disabled = false; };
 }
 
 /* 사업자 정보 글 읽기: "상호: …", "대표자 홍길동", 사업자번호·이메일 모양을 찾는다 */
@@ -307,6 +310,8 @@ function parsePartner(text) {
 
 /* ───────── 팝빌 연동(구글 Apps Script 중계) ───────── */
 // 팝빌 키는 폰에 두지 않는다. 앱은 내 Apps Script 웹 앱에만 요청하고, 스크립트가 팝빌을 부른다.
+// 보낸 뒤 답을 못 받으면 발행이 됐을 수도 있다
+function unsure(why) { const e = new Error(why + '. 발행됐는지 모르니 다시 누르기 전에 팝빌·홈택스에서 발행 여부를 먼저 확인하세요'); e.unsure = true; return e; }
 async function callRelay(action, extra) {
   const cfg = await getSetting('popbill', {});
   if (!cfg.url || !cfg.key) throw new Error('설정에서 팝빌 연동 주소와 앱 키를 먼저 넣어 주세요');
@@ -320,12 +325,11 @@ async function callRelay(action, extra) {
   try { t = await once(); }
   catch (e) {
     if (action !== 'issue') { try { t = await once(); } catch (e2) { e = e2; } }
-    if (t == null) throw new Error(e && e.name === 'AbortError'
-      ? (action === 'issue' ? '연결이 너무 느립니다(45초). 발행됐는지 모르니 다시 누르기 전에 팝빌·홈택스에서 발행 여부를 먼저 확인하세요' : '연동 스크립트 연결이 너무 느립니다(45초). 잠시 뒤 다시 시도하세요')
-      : '인터넷 연결이나 연동 주소를 확인하세요');
+    if (t == null && action === 'issue' && navigator.onLine !== false) throw unsure(e && e.name === 'AbortError' ? '연결이 너무 느립니다(45초)' : '연결이 끊겼습니다');
+    if (t == null) throw new Error(e && e.name === 'AbortError' ? '연동 스크립트 연결이 너무 느립니다(45초). 잠시 뒤 다시 시도하세요' : '인터넷 연결이나 연동 주소를 확인하세요');
   }
   let d;
-  try { d = JSON.parse(t); } catch { throw new Error('연동 스크립트 응답을 읽지 못했습니다(주소·배포 설정 확인)'); }
+  try { d = JSON.parse(t); } catch { throw action === 'issue' ? unsure('연동 스크립트 응답을 읽지 못했습니다') : new Error('연동 스크립트 응답을 읽지 못했습니다(주소·배포 설정 확인)'); }
   if (d.ok === false && d.error === 'denied') throw new Error('앱 키가 스크립트의 APP_KEY와 다릅니다');
   return d;
 }
@@ -369,6 +373,8 @@ async function viewInvoice(id) {
   const pbOn = !!(pb.url && pb.key);
   // 팝빌 발행에 더 필요한 것: 공급받는자 대표자 성명(필수)
   const pbErrors = pbOn && !P.ceo ? ['팝빌 발행에는 공급받는자 대표자 성명이 꼭 필요합니다 (✏️ 고치기)'] : [];
+  // 연결 확인을 못 받은 상태면 실제인지 테스트인지 모르므로 발행을 막는다
+  if (pbOn && !pb.mode) pbErrors.push('팝빌 연결 확인이 끝나지 않아 실제 발행인지 테스트인지 알 수 없습니다. ⚙️ 설정에서 저장하고 연결 확인을 다시 눌러 주세요');
   // 손택스 '건별 발급' 화면에 넣는 순서대로
   const rows = [
     ['p_no', '공급받는자 등록번호', fmtBizNo(P.bizNo), digits(P.bizNo)],
@@ -397,7 +403,7 @@ async function viewInvoice(id) {
       ${errors.length ? `<div class="errbox" role="alert" style="margin-top:0"><b>고쳐야 발행할 수 있습니다 (${errors.length})</b><ul>${errors.map((e) => `<li>${esc(e)}</li>`).join('')}</ul></div>` : '<div class="okbox" style="margin-top:0">✅ 검사 통과 — 발행할 준비가 됐습니다</div>'}
       ${warnings.length ? `<div class="warnlist"><b>확인하세요 (${warnings.length})</b><ul>${warnings.map((e) => `<li>${esc(e)}</li>`).join('')}</ul></div>` : ''}
       ${errors.length ? `<a class="btn primary block" href="#/edit/${v.id}" style="margin-top:10px">✏️ 고치러 가기</a>` : ''}</div>
-    ${errors.length ? '' : `${pbOn ? `<div class="card"><h2>2. 팝빌로 바로 발행 ${pb.mode === 'REAL' ? '<span class="badge s-발행완료">실제</span>' : '<span class="badge s-작성중">테스트</span>'}</h2>
+    ${errors.length ? '' : `${pbOn ? `<div class="card"><h2>2. 팝빌로 바로 발행 ${pb.mode === 'REAL' ? '<span class="badge s-발행완료">실제</span>' : pb.mode ? '<span class="badge s-작성중">테스트</span>' : '<span class="badge s-작성중">확인 필요</span>'}</h2>
       ${pbErrors.length ? `<div class="errbox" style="margin-top:0"><ul>${pbErrors.map((e) => `<li>${esc(e)}</li>`).join('')}</ul></div>` : `
       <div class="muted" style="font-size:13px">${pb.mode === 'REAL' ? '승인하면 팝빌에 등록한 공동인증서로 전자서명되어 <b>국세청 발행</b>되고 거래처 이메일로 발송됩니다. 건당 팝빌 포인트가 차감됩니다.' : '지금은 <b>테스트 모드</b>입니다. 승인해도 실제 국세청 발행은 되지 않습니다.'}</div>
       <button class="btn primary block" id="v_pb" type="button" style="margin-top:10px;min-height:54px;font-size:17px">🔏 발행 승인 (${won(T.total)})</button>
@@ -439,6 +445,8 @@ async function viewInvoice(id) {
     const mgtKey = real ? `TI${digits(v.no)}-${v.id.slice(-8)}` : `TS${Date.now().toString(36)}-${v.id.slice(-6)}`;
     await save({}, `팝빌 ${real ? '발행' : '테스트 발행'} 요청`);
     try {
+      const now = await callRelay('ping'); // 스크립트를 테스트↔실제로 바꾼 뒤 연결 확인을 안 했으면 화면과 다르게 발행될 수 있어 먼저 확인
+      if (!now.ok || now.mode !== pb.mode) throw new Error(now.ok ? `지금 스크립트는 ${now.mode === 'REAL' ? '실제 발행' : '테스트'} 상태인데 이 화면은 ${real ? '실제 발행으로' : '테스트로'} 되어 있어 멈췄습니다. ⚙️ 설정에서 저장하고 연결 확인을 누른 뒤 다시 발행해 주세요` : now.error || '팝빌 연결을 확인하지 못했습니다');
       const d = await callRelay('issue', { invoice: popbillPayload(v, b, mgtKey) });
       if (!d.ok) throw new Error(d.error);
       if (d.mode !== pb.mode) toast(`스크립트 모드가 ${d.mode}입니다(설정에서 연결 확인 다시)`);
@@ -452,10 +460,10 @@ async function viewInvoice(id) {
         alert(`✅ 테스트 발행 성공 (실제 국세청 발행 아님)\n승인번호 ${nts}`);
       }
     } catch (e) {
-      await save({}, `팝빌 발행 실패: ${e.message}`);
-      alert('⚠️ 발행하지 못했습니다\n\n' + e.message);
+      await save({}, `팝빌 발행 ${e.unsure ? '결과를 받지 못함' : '실패'}: ${e.message}`);
+      alert(`⚠️ ${e.unsure ? '발행 결과를 받지 못했습니다' : '발행하지 못했습니다'}\n\n` + e.message);
     }
-    render();
+    if (location.hash.split('?')[0] === `#/i/${id}`) render(); // 기다리는 동안 다른 계산서를 쓰고 있으면 쓰던 내용을 지우지 않는다
   };
   view().querySelectorAll('[data-copy]').forEach((bt) => { bt.onclick = () => { const r = rows.find((x) => x[0] === bt.dataset.copy); if (r) copyRow(r); }; });
   if ($('#v_reset')) $('#v_reset').onclick = async () => { await save({ copied: [] }); render(); };
@@ -607,6 +615,7 @@ async function viewSettings() {
   if ($('#pb_off')) $('#pb_off').onclick = async () => { if (!confirm('팝빌 연동을 끌까요? (손택스 발행은 그대로 쓸 수 있습니다)')) return; await setSetting('popbill', {}); render(); };
   const openPopup = async (action) => {
     const w = window.open('', '_blank');
+    if (w) w.document.write('<meta name="viewport" content="width=device-width,initial-scale=1"><p style="padding:24px;font:18px/1.6 sans-serif">팝빌 화면을 불러오는 중이에요… 인터넷이 느리면 1분쯤 걸려요.</p>');
     try { const d = await callRelay(action); if (!d.ok) throw new Error(d.error); if (w) w.location.href = d.url; else location.href = d.url; }
     catch (e) { if (w) w.close(); alert('열지 못했습니다: ' + e.message); }
   };

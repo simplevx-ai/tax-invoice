@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0B1F4B">
   <title>팝빌 연동 준비</title>
-  <!-- 비밀번호 화면 --><script src="../gate.js"></script><script>window.DANDI_GATE||document.write('<p style="padding:24px;font:16px/1.6 sans-serif">화면을 불러오지 못했어요. 새로고침해 주세요.</p><plaintext hidden>')</script>
+  <!-- 비밀번호 화면 --><script src="../gate.js"></script><script>window.DANDI_GATE||(function(){var n=9;try{var c=+sessionStorage.getItem('dandi-try')||0;sessionStorage.setItem('dandi-try',c+1);n=c}catch(e){}var a=n<3&&navigator.onLine!==false;if(!a)try{sessionStorage.removeItem('dandi-try')}catch(e){}document.write('<div style="padding:24px;font:18px/1.6 sans-serif;word-break:keep-all">'+(a?'인터넷이 느려요. 다시 불러오고 있어요…':'인터넷이 약해서 화면을 받지 못했어요.<br><button onclick="location.reload()" style="margin-top:12px;min-height:52px;padding:0 22px;border:0;border-radius:12px;background:#0b1f4b;color:#fff;font:inherit;font-weight:700">다시 불러오기</button>')+'</div><plaintext hidden>');if(a)setTimeout(function(){location.reload()},1500*(n+1))})()</script>
   <link rel="icon" href="../icons/icon-192.png?v=1">
   <link rel="stylesheet" href="../style.css">
   <style>
@@ -95,7 +95,11 @@
   <script>
     (async () => {
       const ta = document.getElementById('code'), msg = document.getElementById('cpMsg');
-      try { ta.value = await (await fetch('Code.gs', { cache: 'no-cache' })).text(); } catch { ta.value = '코드를 불러오지 못했습니다. 인터넷 연결을 확인하세요.'; }
+      try { const r = await fetch('Code.gs', { cache: 'no-cache' }); if (!r.ok) throw 0; ta.value = await r.text(); }
+      catch { // 엉뚱한 글을 복사하지 않게 단추를 '다시 불러오기'로 바꾼다
+        ta.value = '코드를 불러오지 못했습니다. 인터넷 연결을 확인하고 다시 불러와 주세요.';
+        document.getElementById('cp').textContent = '🔄 코드 다시 불러오기'; document.getElementById('cp').onclick = () => location.reload(); return;
+      }
       document.getElementById('cp').onclick = async () => {
         try { await navigator.clipboard.writeText(ta.value); msg.textContent = '복사했습니다'; }
         catch { ta.focus(); ta.select(); msg.textContent = '길게 눌러 전체 선택 후 복사하세요'; }
