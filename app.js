@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const APP_VERSION = '1.2.5';
+const APP_VERSION = '1.2.6';
 const BACKUP_STORES = ['invoices', 'partners', 'settings'];
 const SONTAX_PKG = 'kr.go.nts.android';
 
